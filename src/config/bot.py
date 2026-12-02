@@ -166,6 +166,16 @@ def validate_bot_config(result: dict) -> None:
             raise ValueError(
                 f"bot.{pside}.risk.total_wallet_exposure_limit must be finite and >= 0.0"
             )
+        entry_price_min = get_grouped_bot_value(bot_side, "entry_price_min", default=0.0)
+        try:
+            entry_price_min = float(entry_price_min or 0.0)
+        except (TypeError, ValueError) as exc:
+            raise TypeError(f"bot.{pside}.risk.entry_price_min must be numeric") from exc
+        if not math.isfinite(entry_price_min) or entry_price_min < 0.0:
+            raise ValueError(
+                f"bot.{pside}.risk.entry_price_min must be finite and >= 0; "
+                "0 disables the entry price floor"
+            )
         if twel > 0.0 and n_positions <= 0:
             raise ValueError(
                 f"bot.{pside}.risk.n_positions must be > 0 when "

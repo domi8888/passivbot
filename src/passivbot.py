@@ -15112,6 +15112,7 @@ class Passivbot:
             "entry_we_weight",
             "entry_initial_ema_dist",
             "entry_initial_qty_pct",
+            "entry_price_min",
             "entry_trailing_double_down_factor",
             "entry_trailing_retracement_pct",
             "entry_trailing_threshold_pct",

@@ -2582,6 +2582,25 @@ mod core {
         })
     }
 
+    fn entry_price_gate_allows(bot: &BotParams, book: &OrderBook) -> bool {
+        let floor = bot.entry_price_min;
+        if !floor.is_finite() || floor <= 0.0 {
+            return true;
+        }
+        let reference = if book.bid.is_finite()
+            && book.ask.is_finite()
+            && book.bid > 0.0
+            && book.ask > 0.0
+        {
+            (book.bid + book.ask) * 0.5
+        } else if book.bid.is_finite() && book.bid > 0.0 {
+            book.bid
+        } else {
+            book.ask
+        };
+        reference.is_finite() && reference > floor
+    }
+
     fn should_generate_entries(mode: TradingMode, has_pos: bool, allow_initial: bool) -> bool {
         match mode {
             TradingMode::Manual => false,
@@ -3784,14 +3803,16 @@ mod core {
                     // No position on either side - decide based on eligibility and EMA band distance
                     let long_enabled = enabled_long
                         && symbol_side_eligible(s, PositionSide::Long)
-                        && should_generate_entries(effective_mode(s.long.mode, false), false, true);
+                        && should_generate_entries(effective_mode(s.long.mode, false), false, true)
+                        && entry_price_gate_allows(&s.long.bot_params, &s.order_book);
                     let short_enabled = enabled_short
                         && symbol_side_eligible(s, PositionSide::Short)
                         && should_generate_entries(
                             effective_mode(s.short.mode, false),
                             false,
                             true,
-                        );
+                        )
+                        && entry_price_gate_allows(&s.short.bot_params, &s.order_book);
 
                     if long_enabled && !short_enabled {
                         workspace.one_way_block_initial_short[idx] = true;
@@ -3956,7 +3977,8 @@ mod core {
                         closes.push(p);
                     }
                 } else {
-                    let wants_entries = should_generate_entries(mode, has_pos, allow_initial);
+                    let wants_entries = should_generate_entries(mode, has_pos, allow_initial)
+                        && entry_price_gate_allows(&s.long.bot_params, &s.order_book);
                     let wants_closes = should_generate_closes(mode, has_pos);
                     if wants_entries || wants_closes {
                         let (generated_entries, generated_closes, close_inputs_unavailable) =
@@ -4052,7 +4074,8 @@ mod core {
                         closes.push(p);
                     }
                 } else {
-                    let wants_entries = should_generate_entries(mode, has_pos, allow_initial);
+                    let wants_entries = should_generate_entries(mode, has_pos, allow_initial)
+                        && entry_price_gate_allows(&s.short.bot_params, &s.order_book);
                     let wants_closes = should_generate_closes(mode, has_pos);
                     if wants_entries || wants_closes {
                         let (generated_entries, generated_closes, close_inputs_unavailable) =

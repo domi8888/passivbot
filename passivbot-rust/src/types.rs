@@ -488,6 +488,11 @@ pub struct BotParams {
     pub entry_initial_ema_dist: f64,
     #[serde(default)]
     pub entry_initial_qty_pct: f64,
+    /// When > 0, block new entries on this side while the reference price
+    /// (bid/ask mid, candle close in backtests) is at or below this level.
+    /// Closes are unaffected. 0 disables the gate.
+    #[serde(default)]
+    pub entry_price_min: f64,
     #[serde(default)]
     pub entry_trailing_double_down_factor: f64,
     #[serde(default)]
@@ -573,6 +578,7 @@ impl Default for BotParams {
             entry_we_weight: 0.0,
             entry_initial_ema_dist: 0.0,
             entry_initial_qty_pct: 0.0,
+            entry_price_min: 0.0,
             entry_trailing_double_down_factor: 0.0,
             entry_trailing_retracement_pct: 0.0,
             entry_trailing_threshold_pct: 0.0,

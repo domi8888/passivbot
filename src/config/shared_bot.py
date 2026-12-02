@@ -19,6 +19,7 @@ BOT_GROUP_FIELD_MAP = {
         "total_exposure_enforcer_policy": "risk_twel_enforcer_policy",
         "total_exposure_enforcer_threshold": "risk_twel_enforcer_threshold",
         "we_excess_allowance_pct": "risk_we_excess_allowance_pct",
+        "entry_price_min": "entry_price_min",
         "position_exposure_enforcer_enabled": "risk_wel_enforcer_enabled",
         "position_exposure_enforcer_threshold": "risk_wel_enforcer_threshold",
     },
