@@ -1,10 +1,13 @@
-# Binance Portfolio Margin: USDT UM perpetuals
+# Binance Portfolio Margin: USDT or USDC UM perpetuals
 
 Passivbot supports a restricted Binance Portfolio Margin (PM) account through
-`BinancePortfolioBot`. The account must use only USDT collateral and USDT-settled
-USDⓈ-M perpetuals. Cross-margin borrowing, accrued margin interest, negative
-balances, non-USDT collateral or settlement, and COIN-M positions are unsupported
-and cause an explicit failure before the balance is admitted to trading.
+`BinancePortfolioBot`. The settlement quote is USDT or USDC, taken from the
+account entry's `quote` field (USDT when omitted). Wallet balance is that quote
+asset's `totalWalletBalance`. Other assets may sit as collateral and are not
+added into the balance. Cross-margin borrowing, accrued margin interest,
+negative balances, open UM positions settled in another quote, and COIN-M
+positions are unsupported and cause an explicit failure before the balance is
+admitted to trading.
 
 This connector does not enable general multi-asset PM, Portfolio Margin Pro,
 spot/margin trading, COIN-M trading, or options. Do not share its collateral pool
@@ -24,14 +27,14 @@ position-risk rows. A zero COIN-M wallet or zero unrealized PnL alone does not p
 that no COIN-M position exists. Missing, duplicate, inconsistent, or non-finite
 required facts remain unavailable; they never become a fabricated zero balance.
 
-Within the supported domain, the USDT asset's `totalWalletBalance` is the wallet
-balance. The connector verifies its debt-free components against
+Within the supported domain, the configured quote asset's `totalWalletBalance`
+is the wallet balance. The connector verifies its debt-free components against
 `crossMarginAsset + umWalletBalance` and verifies the cross-margin asset against
 `crossMarginFree + crossMarginLocked`. UM unrealized PnL is kept separate so the
 ordinary Passivbot equity calculation adds it once.
 
 PAPI `accountEquity` and `actualEquity` are USD-valued equity figures; the former
-also applies collateral rates. They are not the USDT wallet-balance input.
+also applies collateral rates. They are not the quote wallet-balance input.
 No FX conversion, collateral-haircut estimate, or subtraction of only the bot's
 own positions is used to reinterpret them.
 

@@ -122,11 +122,35 @@ def test_pm_rejects_debt_and_other_settlement_ledgers(field):
         pm_bot()._get_balance(payload([balance_row(**{field: '0.01'})]))
 
 
-def test_pm_rejects_other_collateral_even_when_it_is_not_allocated_to_futures():
+def test_pm_ignores_other_collateral_when_reading_quote_wallet():
     other = balance_row('BTC', totalWalletBalance='0.1', crossMarginAsset='0.1',
                         crossMarginFree='0.1', umWalletBalance='0', umUnrealizedPNL='0')
-    with pytest.raises(FatalBotException, match='only USDT collateral'):
+    assert pm_bot()._get_balance(payload([balance_row(), other])) == 1000.0
+
+
+def test_pm_rejects_debt_on_non_quote_collateral():
+    other = balance_row('BTC', totalWalletBalance='0.1', crossMarginAsset='0.1',
+                        crossMarginFree='0.1', umWalletBalance='0', umUnrealizedPNL='0',
+                        crossMarginBorrowed='0.01')
+    with pytest.raises(FatalBotException, match='does not support'):
         pm_bot()._get_balance(payload([balance_row(), other]))
+
+
+def test_pm_reads_usdc_wallet_and_ignores_other_collateral():
+    bot = pm_bot()
+    bot.quote = 'USDC'
+    usdc = balance_row('USDC', totalWalletBalance='2500', crossMarginAsset='2000',
+                       crossMarginFree='2000', umWalletBalance='500', umUnrealizedPNL='10')
+    other = balance_row('BTC', totalWalletBalance='0.1', crossMarginAsset='0.1',
+                        crossMarginFree='0.1', umWalletBalance='0', umUnrealizedPNL='0')
+    assert bot._get_balance(payload([balance_row(), other, usdc])) == 2500.0
+
+
+def test_pm_rejects_missing_configured_quote_wallet():
+    bot = pm_bot()
+    bot.quote = 'USDC'
+    with pytest.raises(ValueError, match='missing USDC wallet balance'):
+        bot._get_balance(payload([balance_row()]))
 
 
 @pytest.mark.parametrize('positions,error', [
@@ -166,6 +190,24 @@ async def test_pm_position_rejects_non_usdt_um_exposure():
     bot.cca.papiGetUmPositionRisk = AsyncMock(return_value=[
         {'symbol': 'BTCUSDC', 'positionAmt': '0.01'}])
     with pytest.raises(FatalBotException, match='only USDT-settled'):
+        await bot.fetch_positions()
+
+
+@pytest.mark.asyncio
+async def test_pm_position_accepts_usdc_btc_and_rejects_usdt_settlement():
+    bot = pm_bot()
+    bot.quote = 'USDC'
+    raw = dict(symbol='BTCUSDC', positionAmt='0.01', entryPrice='50000',
+               positionSide='LONG', updateTime=1_700_000_000_000)
+    bot.get_symbol_id_inv = lambda value: {'BTCUSDC': 'BTC/USDC:USDC'}[value]
+    bot.cca.papiGetUmPositionRisk = AsyncMock(return_value=[raw])
+    positions = await bot.fetch_positions()
+    assert positions[0]['symbol'] == 'BTC/USDC:USDC'
+    assert positions[0]['size'] == 0.01
+    assert positions[0]['position_side'] == 'long'
+    bot.cca.papiGetUmPositionRisk = AsyncMock(return_value=[
+        {'symbol': 'BTCUSDT', 'positionAmt': '0.01'}])
+    with pytest.raises(FatalBotException, match='only USDC-settled'):
         await bot.fetch_positions()
 
 
@@ -312,12 +354,23 @@ async def test_pm_signed_reads_config_and_cancellation_use_papi(signed_pm_bot):
         assert bot.ccp.options['broker']['future'] == 'x-' + bot.broker_code
 
 
-@pytest.mark.parametrize('quote', ['USDC', 'BTC', '', None])
+@pytest.mark.parametrize('quote', ['BTC', '', None])
 def test_pm_rejects_unsupported_quote_before_creating_sessions(quote):
     bot = pm_bot()
     bot.user_info = {'quote': quote}
-    with pytest.raises(FatalBotException, match='only USDT-quoted'):
+    with pytest.raises(FatalBotException, match='only USDT or USDC'):
         bot.create_ccxt_sessions()
+
+
+def test_pm_accepts_usdc_quote_before_creating_sessions(monkeypatch):
+    bot = pm_bot()
+    bot.user_info = {'quote': 'usdc'}
+    bot.cca = SimpleNamespace(options={})
+    bot.ccp = None
+    monkeypatch.setattr(BinanceBot, 'create_ccxt_sessions', lambda self: None)
+    bot.create_ccxt_sessions()
+    assert bot.user_info['quote'] == 'USDC'
+    assert bot.cca.options['portfolioMargin'] is True
 
 
 @pytest.mark.parametrize('amount', ['1e999', '1e-999'])
