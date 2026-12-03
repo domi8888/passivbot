@@ -3670,7 +3670,7 @@ class MpsTrailingMartingaleRunner(MpsEmaAnchorRunner):
         params = _upgrade_legacy_single_coin_wel_params(
             params,
             side_width=len(TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS),
-            per_lot_tail=1,
+            per_lot_tail=2,
         )
         expected = len(TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS) * 2
         if params.ndim != 2 or params.shape[1] != expected:

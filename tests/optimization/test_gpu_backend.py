@@ -1195,6 +1195,8 @@ def test_trailing_martingale_bound_map_covers_both_directional_shapes():
         "close_retracement_base_pct",
         "close_retracement_volatility_1h_weight",
         "close_retracement_volatility_1m_weight",
+        "close_per_lot_tp_markup_pct",
+        "close_per_lot_tp_max_age_minutes",
         "risk_entry_cooldown_minutes",
         "entry_cooldown_min_duration_minutes",
         "entry_cooldown_max_duration_minutes",

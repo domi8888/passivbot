@@ -9,7 +9,11 @@ since the latest release tag; these features may already be available when insta
 - 新增逐笔止盈（仅回测）：`bot.<side>.strategy.trailing_martingale.close.per_lot_tp_markup_pct`
   （默认 `0`，关闭）。整仓处于水下时，每笔新加仓为其单独挂一张
   `fill_price * (1 ± markup)` 的只减不增止盈单；价格回升时自动成交，普通均价平仓让量。
-  第一阶段仅支持回测，实盘开启会直接报错。
+  单币 GPU 优化器已把它加入连续搜索空间（可作搜索维度，也可固定在 `fixed_params`）；
+  多币 GPU 与实盘仍拒绝 `markup > 0`。实盘开启会直接报错。
+- 新增逐笔止盈挂单存活上限：`bot.<side>.strategy.trailing_martingale.close.per_lot_tp_max_age_minutes`
+  （默认 `0`，不限制）。到期只撤掉该止盈挂单，仓位保留；仍由普通均价平仓接管。
+  回测与单币 GPU 优化器均支持，且可作为连续搜索维度；多币 GPU 与实盘仍不支持。
 
 ## v8.2.0 - 2026-11-29
 
