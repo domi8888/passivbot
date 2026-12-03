@@ -39,7 +39,33 @@ constant int SCALAR_COLS = 68;
 constant int SCALAR_COLS = 66;
 #endif
 constant int GAP_BINS = 128;
-constant int SIDE_PARAMS = 81;
+// 58 public strategy columns followed by 20 decimal metadata + 4 flag words.
+constant int SIDE_PARAMS = 82;
+// Resting per-lot take-profit slots are bounded by the position ladder size.
+constant int PER_LOT_MAX = 128;
+
+struct PerLotSlot {
+    int ticks;
+    float qty;
+};
+
+struct PerLotState {
+    int count;
+    PerLotSlot slots[PER_LOT_MAX];
+};
+
+inline void clear_per_lot_state(thread PerLotState& state) {
+    state.count = 0;
+}
+
+inline void push_per_lot_slot(thread PerLotState& state, int ticks, float qty) {
+    if (state.count < PER_LOT_MAX && ticks > 0 && qty > 0.0f) {
+        state.slots[state.count].ticks = ticks;
+        state.slots[state.count].qty = qty;
+        state.count += 1;
+    }
+}
+
 #ifdef PASSIVBOT_STRATEGY_EQ_RECOVERY_DISTRIBUTION_ENABLED
 constant float RECOVERY_FAIL_CLOSED_SENTINEL = -3.402823466e+38f;
 #endif
@@ -326,6 +352,7 @@ struct TmSide {
     float entry_retracement_v1h, entry_retracement_v1m;
 #endif
     float close_qty_pct, close_threshold_base, close_threshold_we;
+    float per_lot_tp_markup;
 #if !PASSIVBOT_TM_VOLATILITY_DISABLED
     float close_threshold_v1h, close_threshold_v1m;
     float close_retracement_base, close_retracement_v1h, close_retracement_v1m;
@@ -476,11 +503,12 @@ inline TmSide load_side(constant float* p, int o, float seed) {
     s.alpha1h = p[o + 2] > 0.0f ? 2.0f / (fmax(p[o + 2], 1.0f) + 1.0f) : 0.0f;
     s.alpha1m = p[o + 3] > 0.0f ? clamp(2.0f / (p[o + 3] + 1.0f), 0.0f, 1.0f) : 0.0f;
 #endif
-    for (int i = 0; i < 5; ++i) s.decimals[i] = load_gpu_decimal(p, o + 57 + i * 4);
-    s.decimal_static_entry = p[o + 77] == 0.0f;
-    s.decimal_static_entry_retracement = p[o + 78] == 0.0f;
-    s.decimal_static_close = p[o + 79] == 0.0f;
-    s.decimal_static_close_retracement = p[o + 80] == 0.0f;
+    for (int i = 0; i < 5; ++i) s.decimals[i] = load_gpu_decimal(p, o + 58 + i * 4);
+    s.decimal_static_entry = p[o + 78] == 0.0f;
+    s.decimal_static_entry_retracement = p[o + 79] == 0.0f;
+    s.decimal_static_close = p[o + 80] == 0.0f;
+    s.decimal_static_close_retracement = p[o + 81] == 0.0f;
+    s.per_lot_tp_markup = fmax(p[o + 57], 0.0f);
     s.ddf = p[o + 4];
     s.initial_ema_dist = p[o + 5];
     s.initial_qty_pct = p[o + 6];
@@ -1873,6 +1901,8 @@ inline bool force_close_delisted_position(
 struct TrailingMartingaleSingleCoinReplayState {
     TmSide long_side;
     TmSide short_side;
+    PerLotState long_per_lot;
+    PerLotState short_per_lot;
     HslState long_hsl;
     HslState short_hsl;
 #if PASSIVBOT_HSL_DIAGNOSTICS_ENABLED
@@ -2131,6 +2161,10 @@ inline void passivbot_single_coin_impl(
     float short_position_last_fill_k = -1.0f;
     float last_fill_k = -1.0f;
     float first_fill_k = -1.0f;
+    PerLotState long_per_lot;
+    PerLotState short_per_lot;
+    clear_per_lot_state(long_per_lot);
+    clear_per_lot_state(short_per_lot);
 #if PASSIVBOT_ENTRY_INTERVAL_ENABLED
     float long_last_initial_entry_k = -1.0f;
     float short_last_initial_entry_k = -1.0f;
@@ -2218,6 +2252,8 @@ inline void passivbot_single_coin_impl(
         const TrailingMartingaleSingleCoinReplayState state = replay_states[b];
         long_side = state.long_side;
         short_side = state.short_side;
+        long_per_lot = state.long_per_lot;
+        short_per_lot = state.short_per_lot;
         long_hsl = state.long_hsl;
         short_hsl = state.short_hsl;
 #if PASSIVBOT_HSL_DIAGNOSTICS_ENABLED
@@ -2458,6 +2494,122 @@ inline void passivbot_single_coin_impl(
         bool long_entry_fill = false;
         bool short_close_fill = false;
         bool short_entry_fill = false;
+        // Resting per-lot take-profit orders fill before ordinary closes because
+        // their mark-up prices sit nearer the market. Panic episodes skip them,
+        // matching the orchestrator's merge guard.
+        bool long_per_lot_fill = false;
+        bool short_per_lot_fill = false;
+#if !defined(PASSIVBOT_TRAILING_SHORT_ONLY)
+        if (valid && alive && long_enabled && !long_side.close_is_panic
+                && long_side.psize > 0.0f && long_per_lot.count > 0) {
+            for (int i = 0; i < long_per_lot.count; ) {
+                PerLotSlot slot = long_per_lot.slots[i];
+                if (slot.ticks > high_fill_max_tick) { ++i; continue; }
+                float slot_price = float(slot.ticks) * price_step;
+                float adj = fmin(round_step(slot.qty, qty_step), long_side.psize);
+                if (!(adj > 0.0f) || !(long_side.pprice > 0.0f)) {
+                    long_per_lot.slots[i] =
+                        long_per_lot.slots[long_per_lot.count - 1];
+                    long_per_lot.count -= 1;
+                    continue;
+                }
+                bool gate_ok = realized_loss_proxy_allows_close(
+                    adj, slot_price, long_side.pprice, false,
+                    c_mult, maker_fee, loss_gate_enabled);
+                if (!gate_ok) { ++i; continue; }
+                float pnl = adj * c_mult * (slot_price - long_side.pprice);
+                float fee = adj * slot_price * c_mult * maker_fee;
+                record_directional_gross_pnl(
+                    pnl, profit_sum, loss_sum, profit_sum_long, loss_sum_long
+                );
+                balance += pnl - fee;
+                record_realized_net(
+                    pnl - fee, realized_pnl_cumsum_last,
+                    realized_pnl_cumsum_max, realized_pnl_cumsum_long,
+                    realized_pnl_cumsum_short, day_fill_count, fill_count,
+                    fill_count_entry, fill_count_long, pnl_recovery_peak,
+                    pnl_recovery_peak_k, pnl_recovery_max_min, kf, false, true
+                );
+                float new_psize = fmax(
+                    round_step(long_side.psize - adj, qty_step), 0.0f
+                );
+                day_volume += fabs(adj) * slot_price / balance;
+                long_side.psize = new_psize;
+                long_per_lot.slots[i] = long_per_lot.slots[long_per_lot.count - 1];
+                long_per_lot.count -= 1;
+                long_per_lot_fill = true;
+                if (new_psize <= 0.0f) {
+                    long_side.pprice = 0.0f;
+                    if (long_side.pos_open_k >= 0.0f) {
+                        float held_min = kf - long_side.pos_open_k;
+                        held_max_min = fmax(held_max_min, held_min);
+                        held_sum_min += held_min;
+                        held_sum_sq_min += held_min * held_min;
+                        held_count += 1.0f;
+                    }
+                    long_side.pos_open_k = -1.0f;
+                    long_per_lot.count = 0;
+                    break;
+                }
+            }
+        }
+#endif
+#if !defined(PASSIVBOT_TRAILING_LONG_ONLY)
+        if (valid && alive && short_enabled && !short_side.close_is_panic
+                && short_side.psize > 0.0f && short_per_lot.count > 0) {
+            for (int i = 0; i < short_per_lot.count; ) {
+                PerLotSlot slot = short_per_lot.slots[i];
+                if (slot.ticks <= low_nonfill_max_tick) { ++i; continue; }
+                float slot_price = float(slot.ticks) * price_step;
+                float adj = fmin(round_step(slot.qty, qty_step), short_side.psize);
+                if (!(adj > 0.0f) || !(short_side.pprice > 0.0f)) {
+                    short_per_lot.slots[i] =
+                        short_per_lot.slots[short_per_lot.count - 1];
+                    short_per_lot.count -= 1;
+                    continue;
+                }
+                bool gate_ok = realized_loss_proxy_allows_close(
+                    adj, slot_price, short_side.pprice, true,
+                    c_mult, maker_fee, loss_gate_enabled);
+                if (!gate_ok) { ++i; continue; }
+                float pnl = adj * c_mult * (short_side.pprice - slot_price);
+                float fee = adj * slot_price * c_mult * maker_fee;
+                record_directional_gross_pnl(
+                    pnl, profit_sum, loss_sum, profit_sum_short, loss_sum_short
+                );
+                balance += pnl - fee;
+                record_realized_net(
+                    pnl - fee, realized_pnl_cumsum_last,
+                    realized_pnl_cumsum_max, realized_pnl_cumsum_long,
+                    realized_pnl_cumsum_short, day_fill_count, fill_count,
+                    fill_count_entry, fill_count_long, pnl_recovery_peak,
+                    pnl_recovery_peak_k, pnl_recovery_max_min, kf, false, false
+                );
+                float new_psize = fmax(
+                    round_step(short_side.psize - adj, qty_step), 0.0f
+                );
+                day_volume += fabs(adj) * slot_price / balance;
+                short_side.psize = new_psize;
+                short_per_lot.slots[i] =
+                    short_per_lot.slots[short_per_lot.count - 1];
+                short_per_lot.count -= 1;
+                short_per_lot_fill = true;
+                if (new_psize <= 0.0f) {
+                    short_side.pprice = 0.0f;
+                    if (short_side.pos_open_k >= 0.0f) {
+                        float held_min = kf - short_side.pos_open_k;
+                        held_max_min = fmax(held_max_min, held_min);
+                        held_sum_min += held_min;
+                        held_sum_sq_min += held_min * held_min;
+                        held_count += 1.0f;
+                    }
+                    short_side.pos_open_k = -1.0f;
+                    short_per_lot.count = 0;
+                    break;
+                }
+            }
+        }
+#endif
 #if !defined(PASSIVBOT_TRAILING_SHORT_ONLY)
         bool long_close_ready = valid && alive && long_enabled
             && long_side.close_qty > 0.0f && long_side.psize > 0.0f;
@@ -3062,7 +3214,7 @@ inline void passivbot_single_coin_impl(
             long_side.secondary_close_qty = 0.0f;
         }
 
-        if (long_close_fill && long_side.psize <= 0.0f) {
+        if ((long_close_fill || long_per_lot_fill) && long_side.psize <= 0.0f) {
             finish_hsl_scoped_episode_at_flat(
                     long_hsl, &short_hsl, false, short_side.psize > 0.0f,
                     balance, starting_balance, realized_pnl_cumsum_last,
@@ -3156,6 +3308,7 @@ inline void passivbot_single_coin_impl(
                     );
 
                     bool was_flat = long_side.psize <= 0.0f;
+                    float prev_pprice = long_side.pprice;
 #if PASSIVBOT_ENTRY_INTERVAL_ENABLED
                     if (rung == 0 && long_side.entry_gen_psize <= 0.0f) {
                         record_initial_entry_interval(
@@ -3178,6 +3331,21 @@ inline void passivbot_single_coin_impl(
                     long_side.pprice_tick = !entry_market && was_flat
                         ? entry_ticks : -1;
                     long_side.last_inc_k = kf;
+                    // Each underwater add carries its own resting take-profit at
+                    // fill * (1 + markup), at least one tick above the fill.
+                    if (long_side.per_lot_tp_markup > 0.0f && !was_flat
+                            && entry_fill_price < prev_pprice) {
+                        int tp_ticks = directional_ticks(
+                            entry_fill_price * (1.0f + long_side.per_lot_tp_markup),
+                            price_step, true
+                        );
+                        if (float(tp_ticks) * price_step <= entry_fill_price) {
+                            tp_ticks = directional_ticks(
+                                entry_fill_price, price_step, true
+                            ) + 1;
+                        }
+                        push_per_lot_slot(long_per_lot, tp_ticks, eq);
+                    }
                     day_volume += fabs(eq) * entry_fill_price / balance;
                     long_entry_fill = true;
 
@@ -3836,7 +4004,7 @@ inline void passivbot_single_coin_impl(
             short_side.secondary_close_qty = 0.0f;
         }
 
-        if (short_close_fill && short_side.psize <= 0.0f) {
+        if ((short_close_fill || short_per_lot_fill) && short_side.psize <= 0.0f) {
             finish_hsl_scoped_episode_at_flat(
                     short_hsl, &long_hsl, false, long_side.psize > 0.0f,
                     balance, starting_balance, realized_pnl_cumsum_last,
@@ -3930,6 +4098,7 @@ inline void passivbot_single_coin_impl(
                     );
 
                     bool was_flat = short_side.psize <= 0.0f;
+                    float prev_pprice = short_side.pprice;
 #if PASSIVBOT_ENTRY_INTERVAL_ENABLED
                     if (rung == 0 && short_side.entry_gen_psize <= 0.0f) {
                         record_initial_entry_interval(
@@ -3952,6 +4121,20 @@ inline void passivbot_single_coin_impl(
                     short_side.pprice_tick = !entry_market && was_flat
                         ? entry_ticks : -1;
                     short_side.last_inc_k = kf;
+                    // Mirrored per-lot take-profit for underwater short adds.
+                    if (short_side.per_lot_tp_markup > 0.0f && !was_flat
+                            && entry_fill_price > prev_pprice) {
+                        int tp_ticks = directional_ticks(
+                            entry_fill_price * (1.0f - short_side.per_lot_tp_markup),
+                            price_step, false
+                        );
+                        if (float(tp_ticks) * price_step >= entry_fill_price) {
+                            tp_ticks = directional_ticks(
+                                entry_fill_price, price_step, false
+                            ) - 1;
+                        }
+                        push_per_lot_slot(short_per_lot, tp_ticks, eq);
+                    }
                     day_volume += fabs(eq) * entry_fill_price / balance;
                     short_entry_fill = true;
 
@@ -4090,7 +4273,7 @@ inline void passivbot_single_coin_impl(
         }
 
 #if !defined(PASSIVBOT_TRAILING_SHORT_ONLY)
-        if (long_close_fill || long_entry_fill) {
+        if (long_close_fill || long_entry_fill || long_per_lot_fill) {
             if (long_position_last_fill_k >= 0.0f) {
                 position_unchanged_max_min = fmax(
                     position_unchanged_max_min, kf - long_position_last_fill_k
@@ -4100,7 +4283,7 @@ inline void passivbot_single_coin_impl(
         }
 #endif
 #if !defined(PASSIVBOT_TRAILING_LONG_ONLY)
-        if (short_close_fill || short_entry_fill) {
+        if (short_close_fill || short_entry_fill || short_per_lot_fill) {
             if (short_position_last_fill_k >= 0.0f) {
                 position_unchanged_max_min = fmax(
                     position_unchanged_max_min, kf - short_position_last_fill_k
@@ -4110,8 +4293,8 @@ inline void passivbot_single_coin_impl(
         }
 #endif
 
-        bool any_fill = long_close_fill || long_entry_fill
-            || short_close_fill || short_entry_fill;
+        bool any_fill = long_close_fill || long_entry_fill || long_per_lot_fill
+            || short_close_fill || short_entry_fill || short_per_lot_fill;
         if (any_fill) {
             day_has_fill = 1.0f;
             day_touched = true;
@@ -4151,7 +4334,7 @@ inline void passivbot_single_coin_impl(
         if (long_enabled) {
             update_trailing(
                 long_side, high, low, close, valid,
-                long_close_fill || long_entry_fill
+                long_close_fill || long_entry_fill || long_per_lot_fill
             );
         }
 #endif
@@ -4159,10 +4342,13 @@ inline void passivbot_single_coin_impl(
         if (short_enabled) {
             update_trailing(
                 short_side, high, low, close, valid,
-                short_close_fill || short_entry_fill
+                short_close_fill || short_entry_fill || short_per_lot_fill
             );
         }
 #endif
+        // A flat side cannot keep resting per-lot take-profit orders.
+        if (long_side.psize <= 0.0f) long_per_lot.count = 0;
+        if (short_side.psize <= 0.0f) short_per_lot.count = 0;
 
         bool gen = can_gen && alive;
         eq_started = eq_started || gen;
@@ -4665,6 +4851,8 @@ inline void passivbot_single_coin_impl(
         TrailingMartingaleSingleCoinReplayState state;
         state.long_side = long_side;
         state.short_side = short_side;
+        state.long_per_lot = long_per_lot;
+        state.short_per_lot = short_per_lot;
         state.long_hsl = long_hsl;
         state.short_hsl = short_hsl;
 #if PASSIVBOT_HSL_DIAGNOSTICS_ENABLED
