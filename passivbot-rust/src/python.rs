@@ -1984,6 +1984,7 @@ fn trailing_martingale_strategy_params_from_dict(dict: &PyDict) -> PyResult<Valu
             "retracement_base_pct": extract_value::<f64>(close, "retracement_base_pct")?,
             "retracement_volatility_1h_weight": extract_value::<f64>(close, "retracement_volatility_1h_weight")?,
             "retracement_volatility_1m_weight": extract_value::<f64>(close, "retracement_volatility_1m_weight")?,
+            "per_lot_tp_markup_pct": extract_optional_f64(close, "per_lot_tp_markup_pct")?,
         },
     }))
 }
@@ -2677,6 +2678,7 @@ fn make_trailing_martingale_close_params(
         retracement_base_pct: close_trailing_retracement_pct,
         retracement_volatility_1h_weight: close_weight_volatility_1h,
         retracement_volatility_1m_weight: close_weight_volatility_1m,
+        per_lot_tp_markup_pct: 0.0,
     }
 }
 

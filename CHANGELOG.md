@@ -6,6 +6,11 @@ since the latest release tag; these features may already be available when insta
 
 ## Unreleased
 
+- 新增逐笔止盈（仅回测）：`bot.<side>.strategy.trailing_martingale.close.per_lot_tp_markup_pct`
+  （默认 `0`，关闭）。整仓处于水下时，每笔新加仓为其单独挂一张
+  `fill_price * (1 ± markup)` 的只减不增止盈单；价格回升时自动成交，普通均价平仓让量。
+  第一阶段仅支持回测，实盘开启会直接报错。
+
 ## v8.2.0 - 2026-11-29
 
 The final v8 feature release ships package `8.2.0` and config schema `v8.6.0`. Supported

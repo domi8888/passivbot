@@ -18126,6 +18126,24 @@ class Passivbot:
                 trailing, trailing_available = _orchestrator_trailing_input(
                     self, symbol, pside
                 )
+                strategy_params = self._strategy_params_to_rust_dict(pside, symbol)
+                # 逐笔止盈第一阶段仅支持回测：实盘开启直接拒绝，避免静默行为差异。
+                close_cfg = (
+                    strategy_params.get("close")
+                    if isinstance(strategy_params, dict)
+                    else None
+                )
+                try:
+                    per_lot_markup = float(
+                        (close_cfg or {}).get("per_lot_tp_markup_pct", 0.0) or 0.0
+                    )
+                except (TypeError, ValueError):
+                    per_lot_markup = 0.0
+                if per_lot_markup > 0.0:
+                    raise ValueError(
+                        "per_lot_tp_markup_pct > 0 目前仅支持回测；"
+                        f"实盘请关闭该项 (symbol={symbol}, side={pside})。"
+                    )
                 return {
                     "mode": mode,
                     "position": {
@@ -18140,9 +18158,7 @@ class Passivbot:
                         pside
                     ),
                     "bot_params": self._bot_params_to_rust_dict(pside, symbol),
-                    "strategy_params": self._strategy_params_to_rust_dict(
-                        pside, symbol
-                    ),
+                    "strategy_params": strategy_params,
                 }
 
             # Build EMA bundle for this symbol.

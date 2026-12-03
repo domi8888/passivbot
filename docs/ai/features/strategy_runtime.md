@@ -287,6 +287,25 @@ the same aggregate cap against current exchange position size, still trimming or
 before the reducer if the position shrank after planning.
 This contract is shared by every strategy kind, including `trailing_grid_v7`.
 
+## Per-Lot Take Profit (Backtest Only)
+
+`bot.<side>.strategy.trailing_martingale.close.per_lot_tp_markup_pct` (default `0.0`, disabled)
+adds an independent resting take-profit for each underwater DCA add.
+
+- A per-lot order is created only when an entry fill happens on an already-nonzero position and the
+  fill price is on the losing side of the prior average price (long: `fill < prior_avg`; short:
+  `fill > prior_avg`). The first entry (flat to position) gets no per-lot order.
+- Quantity equals the entry fill quantity (reduce-only). Price is `fill * (1 + markup)` for longs
+  (quantized up) and `fill * (1 - markup)` for shorts (quantized down), at least one price step
+  away from the fill.
+- The backtester maintains the set of currently resting per-lot orders per coin/side and feeds them
+  into the orchestrator as `SymbolSideInput.per_lot_tp_orders`. They are merged into the ideal
+  closes before the shared trim/gate, so the existing "trim furthest-from-fill first" rule keeps the
+  nearer per-lot closes and caps the ordinary average-price close to the remaining position.
+- When a per-lot order fills it is removed from the set; a flat position clears the set. Rising
+  price therefore auto-fills per-lot orders without any explicit cancel branch.
+- Live trading rejects `per_lot_tp_markup_pct > 0`; GPU/optimizer paths must not silently ignore it.
+
 ## Source Of Truth
 
 Rust owns strategy dispatch and order behavior. If Python docs, adapters, or tests imply old

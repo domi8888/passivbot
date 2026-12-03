@@ -263,6 +263,12 @@ Close threshold/retracement mirrors entries, but close threshold is additive so 
   - If `> 0.0`, the bot waits for price to reach the close threshold and then retrace by the effective retracement.
 - **strategy.trailing_martingale.close.retracement_volatility_1h_weight**, **retracement_volatility_1m_weight**:
   - Close retracement is widened multiplicatively by volatility only. There is intentionally no close retracement wallet-exposure weight.
+- **strategy.trailing_martingale.close.per_lot_tp_markup_pct**:
+  - Only used by the backtester in this version; live trading rejects a value `> 0`.
+  - Default `0.0` disables the feature and preserves existing behavior.
+  - When `> 0`, each new DCA entry that fills while the whole position is underwater gets its own reduce-only take-profit order placed at `fill_price * (1 + markup)` for longs and `fill_price * (1 - markup)` for shorts.
+  - These per-lot closes rest below the average-price close (long) and therefore fill first as price recovers; the ordinary average-price close is automatically trimmed to the remaining position by the existing close-quantity cap.
+  - The first entry (flat to position) does not get a per-lot order; it is still covered by the normal average-price close.
 
 The V8 `trailing_martingale` schema is a clean break from the v7 `trailing_grid` schema. Removed concepts include `entry_trailing_grid_ratio`, `close_trailing_grid_ratio`, `close_grid_markup_start`, and `close_grid_markup_end`. The old `markup_start`/`markup_end` linear TP grid is not part of `trailing_martingale` behavior; recursive closes are now driven by `close.threshold_*`, `close.retracement_*`, and `close.qty_pct`. Those v7 concepts are preserved only by the deprecated `trailing_grid_v7` compatibility strategy.
 
@@ -344,7 +350,8 @@ See [docs/forager.md](forager.md) for a full description of motivation, ranking 
         close.qty_pct, close.threshold_base_pct, close.threshold_we_weight,
         close.threshold_volatility_1h_weight, close.threshold_volatility_1m_weight,
         close.retracement_base_pct,
-        close.retracement_volatility_1h_weight, close.retracement_volatility_1m_weight
+        close.retracement_volatility_1h_weight, close.retracement_volatility_1m_weight,
+        close.per_lot_tp_markup_pct
       ]
       ```
     - `config.bot.long/short` shared fields:
