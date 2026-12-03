@@ -14,6 +14,8 @@ since the latest release tag; these features may already be available when insta
 - 新增逐笔止盈挂单存活上限：`bot.<side>.strategy.trailing_martingale.close.per_lot_tp_max_age_minutes`
   （默认 `0`，不限制）。到期只撤掉该止盈挂单，仓位保留；仍由普通均价平仓接管。
   回测与单币 GPU 优化器均支持，且可作为连续搜索维度；多币 GPU 与实盘仍不支持。
+- Fix Hyperliquid position replay after flips and partial closes. Incorrect entry prices
+  could keep close orders waiting for position confirmation.
 
 ## v8.2.0 - 2026-11-29
 
