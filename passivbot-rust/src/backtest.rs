@@ -551,13 +551,6 @@ struct OrderFillExecution {
 
 // RollingSum (SMA) removed — volume & log range are now tracked via EMAs in `EMAs`.
 
-/// 逐笔止盈挂单 + 创建时刻（毫秒），用于按最长存活时长撤单。
-#[derive(Clone, Copy)]
-struct PerLotTpOrder {
-    order: Order,
-    created_ms: u64,
-}
-
 pub struct Backtest<'a> {
     hlcvs: ArrayView3<'a, f64>,
     btc_usd_prices: ArrayView1<'a, f64>, // Change to ArrayView1 (1D view)
@@ -603,8 +596,8 @@ pub struct Backtest<'a> {
     positions: Positions,
     open_orders: OpenOrders,
     /// 回测维护的逐笔止盈单（每币每侧），即当前挂在场上的每笔水下加仓的独立止盈单。
-    per_lot_tp_orders_long: Vec<Vec<PerLotTpOrder>>,
-    per_lot_tp_orders_short: Vec<Vec<PerLotTpOrder>>,
+    per_lot_tp_orders_long: Vec<Vec<Order>>,
+    per_lot_tp_orders_short: Vec<Vec<Order>>,
     trailing_prices: TrailingPrices,
     pnl_cumsum_running: f64,
     pnl_cumsum_max: f64,
@@ -1484,10 +1477,7 @@ impl<'a> Backtest<'a> {
                         strategy_params: None,
                         parsed_strategy_params: Some(self.strategy_params[idx].long),
                         runtime_budget: Some(self.runtime_budget[idx].long.clone()),
-                        per_lot_tp_orders: self.per_lot_tp_orders_long[idx]
-                            .iter()
-                            .map(|p| p.order)
-                            .collect(),
+                        per_lot_tp_orders: self.per_lot_tp_orders_long[idx].clone(),
                     },
                     short: orchestrator::SymbolSideInput {
                         mode: mode_short,
@@ -1500,10 +1490,7 @@ impl<'a> Backtest<'a> {
                         strategy_params: None,
                         parsed_strategy_params: Some(self.strategy_params[idx].short),
                         runtime_budget: Some(self.runtime_budget[idx].short.clone()),
-                        per_lot_tp_orders: self.per_lot_tp_orders_short[idx]
-                            .iter()
-                            .map(|p| p.order)
-                            .collect(),
+                        per_lot_tp_orders: self.per_lot_tp_orders_short[idx].clone(),
                     },
                 }
             })
@@ -1631,14 +1618,8 @@ impl<'a> Backtest<'a> {
             sym.short.last_increase_fill_timestamp_ms =
                 self.last_increase_fill_timestamp_short[idx];
             // 逐笔止盈单：每个周期把回测维护的挂单重新喂给 orchestrator。
-            sym.long.per_lot_tp_orders = self.per_lot_tp_orders_long[idx]
-                .iter()
-                .map(|p| p.order)
-                .collect();
-            sym.short.per_lot_tp_orders = self.per_lot_tp_orders_short[idx]
-                .iter()
-                .map(|p| p.order)
-                .collect();
+            sym.long.per_lot_tp_orders = self.per_lot_tp_orders_long[idx].clone();
+            sym.short.per_lot_tp_orders = self.per_lot_tp_orders_short[idx].clone();
 
             sym.long.runtime_budget = Some(self.runtime_budget[idx].long.clone());
             sym.short.runtime_budget = Some(self.runtime_budget[idx].short.clone());
@@ -2355,7 +2336,6 @@ impl<'a> Backtest<'a> {
                 return Err(BACKTEST_INTERRUPTED.into());
             }
             self.current_step = k;
-            self.expire_per_lot_tp_orders(k);
             self.validate_held_position_valuation(k)?;
             self.update_unilateralness(k)?;
             for idx in 0..self.n_coins {
@@ -2611,44 +2591,6 @@ impl<'a> Backtest<'a> {
         match strategy {
             StrategyParams::TrailingMartingale(params) => params.close.per_lot_tp_markup_pct,
             _ => 0.0,
-        }
-    }
-
-    /// 逐笔止盈挂单最长存活毫秒数；<=0 表示不限制。
-    #[inline]
-    fn per_lot_tp_max_age_ms(&self, idx: usize, pside: usize) -> u64 {
-        let strategy = match pside {
-            LONG => &self.strategy_params[idx].long,
-            SHORT => &self.strategy_params[idx].short,
-            _ => return 0,
-        };
-        let minutes = match strategy {
-            StrategyParams::TrailingMartingale(params) => {
-                params.close.per_lot_tp_max_age_minutes
-            }
-            _ => 0.0,
-        };
-        if minutes > 0.0 && minutes.is_finite() {
-            (minutes * 60_000.0).round() as u64
-        } else {
-            0
-        }
-    }
-
-    /// 撤掉超过最长存活时长的逐笔止盈挂单；仓位保留不动。
-    fn expire_per_lot_tp_orders(&mut self, k: usize) {
-        let now_ms = self.first_timestamp_ms + (k as u64) * self.interval_ms;
-        for idx in 0..self.n_coins {
-            let max_age = self.per_lot_tp_max_age_ms(idx, LONG);
-            if max_age > 0 {
-                self.per_lot_tp_orders_long[idx]
-                    .retain(|p| now_ms.saturating_sub(p.created_ms) <= max_age);
-            }
-            let max_age = self.per_lot_tp_max_age_ms(idx, SHORT);
-            if max_age > 0 {
-                self.per_lot_tp_orders_short[idx]
-                    .retain(|p| now_ms.saturating_sub(p.created_ms) <= max_age);
-            }
         }
     }
 
@@ -3249,7 +3191,7 @@ impl<'a> Backtest<'a> {
         if matches!(close_fill.order_type, OrderType::ClosePerLotLong) {
             if let Some(pos) = self.per_lot_tp_orders_long[idx]
                 .iter()
-                .position(|p| p.order.order_type == OrderType::ClosePerLotLong)
+                .position(|o| o.order_type == OrderType::ClosePerLotLong)
             {
                 self.per_lot_tp_orders_long[idx].remove(pos);
             }
@@ -3364,7 +3306,7 @@ impl<'a> Backtest<'a> {
         if matches!(order.order_type, OrderType::ClosePerLotShort) {
             if let Some(pos) = self.per_lot_tp_orders_short[idx]
                 .iter()
-                .position(|p| p.order.order_type == OrderType::ClosePerLotShort)
+                .position(|o| o.order_type == OrderType::ClosePerLotShort)
             {
                 self.per_lot_tp_orders_short[idx].remove(pos);
             }
@@ -3463,13 +3405,10 @@ impl<'a> Backtest<'a> {
                 price = round_up(exec.price, price_step) + price_step;
             }
             if price.is_finite() && price > 0.0 {
-                self.per_lot_tp_orders_long[idx].push(PerLotTpOrder {
-                    order: Order {
-                        qty: -order.qty.abs(),
-                        price,
-                        order_type: OrderType::ClosePerLotLong,
-                    },
-                    created_ms: self.first_timestamp_ms + (k as u64) * self.interval_ms,
+                self.per_lot_tp_orders_long[idx].push(Order {
+                    qty: -order.qty.abs(),
+                    price,
+                    order_type: OrderType::ClosePerLotLong,
                 });
             }
         }
@@ -3559,13 +3498,10 @@ impl<'a> Backtest<'a> {
                 price = round_dn(exec.price, price_step) - price_step;
             }
             if price.is_finite() && price > 0.0 {
-                self.per_lot_tp_orders_short[idx].push(PerLotTpOrder {
-                    order: Order {
-                        qty: order.qty.abs(),
-                        price,
-                        order_type: OrderType::ClosePerLotShort,
-                    },
-                    created_ms: self.first_timestamp_ms + (k as u64) * self.interval_ms,
+                self.per_lot_tp_orders_short[idx].push(Order {
+                    qty: order.qty.abs(),
+                    price,
+                    order_type: OrderType::ClosePerLotShort,
                 });
             }
         }
@@ -5098,7 +5034,7 @@ mod tests {
         bt.process_entry_fill_long(1, 0, &order, per_lot_fill_exec(90.0));
 
         assert_eq!(bt.per_lot_tp_orders_long[0].len(), 1);
-        let o = bt.per_lot_tp_orders_long[0][0].order;
+        let o = bt.per_lot_tp_orders_long[0][0];
         assert_eq!(o.order_type, OrderType::ClosePerLotLong);
         assert!((o.qty + 1.0).abs() < 1e-12);
         assert!(o.price >= 90.0 * 1.01 - 1e-9);
@@ -5159,13 +5095,10 @@ mod tests {
             size: 1.0,
             price: 100.0,
         };
-        bt.per_lot_tp_orders_long[0].push(PerLotTpOrder {
-            order: Order {
-                qty: -1.0,
-                price: 90.9,
-                order_type: OrderType::ClosePerLotLong,
-            },
-            created_ms: 0,
+        bt.per_lot_tp_orders_long[0].push(Order {
+            qty: -1.0,
+            price: 90.9,
+            order_type: OrderType::ClosePerLotLong,
         });
         let close = Order {
             qty: -1.0,
@@ -5177,39 +5110,6 @@ mod tests {
 
         assert!(bt.per_lot_tp_orders_long[0].is_empty());
         assert_eq!(bt.positions.long[0].size, 0.0);
-    }
-
-    #[test]
-    fn per_lot_tp_expires_after_max_age_and_keeps_position() {
-        let mut bt = make_per_lot_bt();
-        let mut strategy = tm_strategy_with_per_lot_markup(0.01);
-        if let StrategyParams::TrailingMartingale(ref mut params) = strategy {
-            params.close.per_lot_tp_max_age_minutes = 2.0;
-        }
-        bt.strategy_params[0].long = strategy;
-        bt.positions.long[0] = Position {
-            size: 1.0,
-            price: 100.0,
-        };
-        let order = Order {
-            qty: 1.0,
-            price: 90.0,
-            order_type: OrderType::EntryGridNormalLong,
-        };
-        // 成交在 k=1（created_ms=60_000），仓位变为 2。
-        bt.process_entry_fill_long(1, 0, &order, per_lot_fill_exec(90.0));
-        assert_eq!(bt.per_lot_tp_orders_long[0].len(), 1);
-        assert_eq!(bt.positions.long[0].size, 2.0);
-
-        // 恰好挂满 2 分钟：保留。
-        bt.expire_per_lot_tp_orders(3);
-        assert_eq!(bt.per_lot_tp_orders_long[0].len(), 1);
-
-        // 超过 2 分钟：撤单，但仓位不动。
-        bt.expire_per_lot_tp_orders(4);
-        assert!(bt.per_lot_tp_orders_long[0].is_empty());
-        assert_eq!(bt.positions.long[0].size, 2.0);
-        assert_eq!(bt.positions.long[0].price, 95.0);
     }
 
     #[test]
@@ -5228,7 +5128,7 @@ mod tests {
         bt.process_entry_fill_short(1, 0, &order, per_lot_fill_exec(110.0));
 
         assert_eq!(bt.per_lot_tp_orders_short[0].len(), 1);
-        let o = bt.per_lot_tp_orders_short[0][0].order;
+        let o = bt.per_lot_tp_orders_short[0][0];
         assert_eq!(o.order_type, OrderType::ClosePerLotShort);
         assert!((o.qty - 1.0).abs() < 1e-12);
         assert!(o.price <= 110.0 * 0.99 + 1e-9);

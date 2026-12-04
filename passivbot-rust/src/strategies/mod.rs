@@ -82,8 +82,6 @@ pub struct TrailingMartingaleCloseParams {
     pub retracement_volatility_1m_weight: f64,
     /// 逐笔止盈 mark-up（小数）。<=0 关闭；仅回测生效。
     pub per_lot_tp_markup_pct: f64,
-    /// 逐笔止盈挂单最长存活分钟数。<=0 不限制；到期只撤单，仓位保留。
-    pub per_lot_tp_max_age_minutes: f64,
 }
 
 impl TrailingMartingaleParams {

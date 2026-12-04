@@ -303,14 +303,8 @@ adds an independent resting take-profit for each underwater DCA add.
   closes before the shared trim/gate, so the existing "trim furthest-from-fill first" rule keeps the
   nearer per-lot closes and caps the ordinary average-price close to the remaining position.
 - When a per-lot order fills it is removed from the set; a flat position clears the set. Rising
-  price therefore auto-fills per-lot orders.
-- `bot.<side>.strategy.trailing_martingale.close.per_lot_tp_max_age_minutes` (default `0.0`,
-  disabled) caps how long an order may rest. Each bar the backtester drops orders older than the
-  cap; the position is kept, so the ordinary average-price close takes over. Live is unaffected
-  because it rejects the mark-up itself.
-- Live trading rejects `per_lot_tp_markup_pct > 0`. The CPU optimizer and single-coin GPU proxy
-  support both the mark-up and the max-age cap as search dimensions; the multicoin GPU proxy still
-  rejects either being active.
+  price therefore auto-fills per-lot orders without any explicit cancel branch.
+- Live trading rejects `per_lot_tp_markup_pct > 0`; GPU/optimizer paths must not silently ignore it.
 
 ## Source Of Truth
 

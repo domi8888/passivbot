@@ -286,9 +286,8 @@ TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS = (
     *UNSTUCK_EMA_PARAM_KEYS,
     *ADAPTIVE_PARAM_KEYS,
     # Appended after the adaptive block so every existing Metal offset stays
-    # stable; the private decimal metadata shifts by the trailing count.
+    # stable; the private decimal metadata shifts by one word accordingly.
     "close_per_lot_tp_markup_pct",
-    "close_per_lot_tp_max_age_minutes",
 )
 
 TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS = (

@@ -39,15 +39,14 @@ constant int SCALAR_COLS = 68;
 constant int SCALAR_COLS = 66;
 #endif
 constant int GAP_BINS = 128;
-// 59 public strategy columns followed by 20 decimal metadata + 4 flag words.
-constant int SIDE_PARAMS = 83;
+// 58 public strategy columns followed by 20 decimal metadata + 4 flag words.
+constant int SIDE_PARAMS = 82;
 // Resting per-lot take-profit slots are bounded by the position ladder size.
 constant int PER_LOT_MAX = 128;
 
 struct PerLotSlot {
     int ticks;
     float qty;
-    int created_k;
 };
 
 struct PerLotState {
@@ -59,13 +58,10 @@ inline void clear_per_lot_state(thread PerLotState& state) {
     state.count = 0;
 }
 
-inline void push_per_lot_slot(
-    thread PerLotState& state, int ticks, float qty, int created_k
-) {
+inline void push_per_lot_slot(thread PerLotState& state, int ticks, float qty) {
     if (state.count < PER_LOT_MAX && ticks > 0 && qty > 0.0f) {
         state.slots[state.count].ticks = ticks;
         state.slots[state.count].qty = qty;
-        state.slots[state.count].created_k = created_k;
         state.count += 1;
     }
 }
@@ -357,7 +353,6 @@ struct TmSide {
 #endif
     float close_qty_pct, close_threshold_base, close_threshold_we;
     float per_lot_tp_markup;
-    float per_lot_tp_max_age;
 #if !PASSIVBOT_TM_VOLATILITY_DISABLED
     float close_threshold_v1h, close_threshold_v1m;
     float close_retracement_base, close_retracement_v1h, close_retracement_v1m;
@@ -508,13 +503,12 @@ inline TmSide load_side(constant float* p, int o, float seed) {
     s.alpha1h = p[o + 2] > 0.0f ? 2.0f / (fmax(p[o + 2], 1.0f) + 1.0f) : 0.0f;
     s.alpha1m = p[o + 3] > 0.0f ? clamp(2.0f / (p[o + 3] + 1.0f), 0.0f, 1.0f) : 0.0f;
 #endif
-    for (int i = 0; i < 5; ++i) s.decimals[i] = load_gpu_decimal(p, o + 59 + i * 4);
-    s.decimal_static_entry = p[o + 79] == 0.0f;
-    s.decimal_static_entry_retracement = p[o + 80] == 0.0f;
-    s.decimal_static_close = p[o + 81] == 0.0f;
-    s.decimal_static_close_retracement = p[o + 82] == 0.0f;
+    for (int i = 0; i < 5; ++i) s.decimals[i] = load_gpu_decimal(p, o + 58 + i * 4);
+    s.decimal_static_entry = p[o + 78] == 0.0f;
+    s.decimal_static_entry_retracement = p[o + 79] == 0.0f;
+    s.decimal_static_close = p[o + 80] == 0.0f;
+    s.decimal_static_close_retracement = p[o + 81] == 0.0f;
     s.per_lot_tp_markup = fmax(p[o + 57], 0.0f);
-    s.per_lot_tp_max_age = fmax(p[o + 58], 0.0f);
     s.ddf = p[o + 4];
     s.initial_ema_dist = p[o + 5];
     s.initial_qty_pct = p[o + 6];
@@ -2510,15 +2504,6 @@ inline void passivbot_single_coin_impl(
                 && long_side.psize > 0.0f && long_per_lot.count > 0) {
             for (int i = 0; i < long_per_lot.count; ) {
                 PerLotSlot slot = long_per_lot.slots[i];
-                // Expired orders are cancelled only; the position is kept.
-                if (long_side.per_lot_tp_max_age > 0.0f
-                        && float(k - slot.created_k) * interval_ms
-                            > long_side.per_lot_tp_max_age * 60000.0f) {
-                    long_per_lot.slots[i] =
-                        long_per_lot.slots[long_per_lot.count - 1];
-                    long_per_lot.count -= 1;
-                    continue;
-                }
                 if (slot.ticks > high_fill_max_tick) { ++i; continue; }
                 float slot_price = float(slot.ticks) * price_step;
                 float adj = fmin(round_step(slot.qty, qty_step), long_side.psize);
@@ -2574,14 +2559,6 @@ inline void passivbot_single_coin_impl(
                 && short_side.psize > 0.0f && short_per_lot.count > 0) {
             for (int i = 0; i < short_per_lot.count; ) {
                 PerLotSlot slot = short_per_lot.slots[i];
-                if (short_side.per_lot_tp_max_age > 0.0f
-                        && float(k - slot.created_k) * interval_ms
-                            > short_side.per_lot_tp_max_age * 60000.0f) {
-                    short_per_lot.slots[i] =
-                        short_per_lot.slots[short_per_lot.count - 1];
-                    short_per_lot.count -= 1;
-                    continue;
-                }
                 if (slot.ticks <= low_nonfill_max_tick) { ++i; continue; }
                 float slot_price = float(slot.ticks) * price_step;
                 float adj = fmin(round_step(slot.qty, qty_step), short_side.psize);
@@ -3367,7 +3344,7 @@ inline void passivbot_single_coin_impl(
                                 entry_fill_price, price_step, true
                             ) + 1;
                         }
-                        push_per_lot_slot(long_per_lot, tp_ticks, eq, k);
+                        push_per_lot_slot(long_per_lot, tp_ticks, eq);
                     }
                     day_volume += fabs(eq) * entry_fill_price / balance;
                     long_entry_fill = true;
@@ -4156,7 +4133,7 @@ inline void passivbot_single_coin_impl(
                                 entry_fill_price, price_step, false
                             ) - 1;
                         }
-                        push_per_lot_slot(short_per_lot, tp_ticks, eq, k);
+                        push_per_lot_slot(short_per_lot, tp_ticks, eq);
                     }
                     day_volume += fabs(eq) * entry_fill_price / balance;
                     short_entry_fill = true;

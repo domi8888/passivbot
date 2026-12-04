@@ -398,13 +398,6 @@ TRAILING_MARTINGALE_STRATEGY_BOUND_MAP = {
 
 TRAILING_MARTINGALE_BOUND_MAP = {
     **TRAILING_MARTINGALE_STRATEGY_BOUND_MAP,
-    # Per-lot take-profit is implemented in the single-coin Metal kernel only,
-    # so it is searchable here but deliberately absent from the multicoin map.
-    **{
-        f"{side}_close_per_lot_{suffix}": f"{side}_close_per_lot_{suffix}"
-        for side in ("long", "short")
-        for suffix in ("tp_markup_pct", "tp_max_age_minutes")
-    },
     **{
         f"{side}_{bound_suffix}": f"{side}_{parameter}"
         for side in ("long", "short")
