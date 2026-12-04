@@ -383,19 +383,17 @@ def _tm_dispatch_specialization(
 
 
 def _upgrade_legacy_single_coin_wel_params(
-    params: np.ndarray, *, side_width: int, per_lot_tail: int = 0
+    params: np.ndarray, *, side_width: int
 ) -> np.ndarray:
     """Upgrade pre-independent-EMA rows, with or without the legacy WEL column.
 
     The old ABI used the strategy horizons for unstuck. Preserve those horizons
     when accepting its rows; current producers always supply explicit spans.
-    ``per_lot_tail`` counts columns appended after the adaptive block (the
-    trailing-martingale per-lot take-profit knob) so legacy widths stay put.
     """
     if params.ndim != 2 or params.shape[1] == side_width * 2:
         return params
     legacy_width = params.shape[1] // 2
-    previous_width = side_width - len(ADAPTIVE_PARAM_KEYS) - per_lot_tail
+    previous_width = side_width - len(ADAPTIVE_PARAM_KEYS)
     if params.shape[1] % 2 or legacy_width not in (
         previous_width,
         previous_width - 2,
@@ -413,8 +411,6 @@ def _upgrade_legacy_single_coin_wel_params(
         if legacy_width != previous_width:
             parts.append(side[:, strategy_start : strategy_start + 2])
         parts.append(np.broadcast_to(defaults, (len(params), len(defaults))))
-        if per_lot_tail:
-            parts.append(np.zeros((len(params), per_lot_tail), dtype=params.dtype))
         sides.append(np.concatenate(parts, axis=1))
     return np.concatenate(sides, axis=1)
 
@@ -3670,7 +3666,6 @@ class MpsTrailingMartingaleRunner(MpsEmaAnchorRunner):
         params = _upgrade_legacy_single_coin_wel_params(
             params,
             side_width=len(TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS),
-            per_lot_tail=1,
         )
         expected = len(TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS) * 2
         if params.ndim != 2 or params.shape[1] != expected:

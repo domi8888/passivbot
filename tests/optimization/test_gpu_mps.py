@@ -11362,7 +11362,6 @@ def _tm_single_row(
         )
         + [-1.0, 2.0, 3.0]
         + list(_ADAPTIVE_DISABLED_VALUES.values())
-        + [0.0]  # close_per_lot_tp_markup_pct
     )
 
 

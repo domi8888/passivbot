@@ -1938,16 +1938,6 @@ class MpsSingleCoinProxy:
                 strategy = flatten_trailing_martingale_params(
                     strategy, flatten_shared_bot_side(config["bot"][side])
                 )
-                close_cfg = (
-                    config["bot"][side]
-                    .get("strategy", {})
-                    .get(self.strategy_kind, {})
-                    .get("close", {})
-                    or {}
-                )
-                strategy["close_per_lot_tp_markup_pct"] = float(
-                    close_cfg.get("per_lot_tp_markup_pct", 0.0) or 0.0
-                )
             else:
                 strategy["entry_cooldown_minutes"] = float(
                     config["bot"][side]["entry_cooldown"]["base_duration_minutes"] or 0.0
@@ -3127,22 +3117,6 @@ class MpsMulticoinProxy:
                 first_strategy = flatten_trailing_martingale_params(
                     first_strategy, first_bot
                 )
-                markup = float(
-                    (
-                        config["bot"][side]
-                        .get("strategy", {})
-                        .get(self.strategy_kind, {})
-                        .get("close", {})
-                        or {}
-                    ).get("per_lot_tp_markup_pct", 0.0)
-                    or 0.0
-                )
-                if markup > 0.0:
-                    raise ValueError(
-                        "per_lot_tp_markup_pct > 0 is not supported by the "
-                        "multicoin GPU proxy; restrict the universe to one coin "
-                        "or set it to 0."
-                    )
             weights = first_bot.get("forager_score_weights", {}) or {}
             first_strategy.update(
                 {

@@ -296,6 +296,24 @@ def _build_optimizer_boundary_configs(config: dict, *, rms_consumer_corner: bool
     ]
 
 
+def _reject_per_lot_tp_for_optimizer(config: dict) -> None:
+    """逐笔止盈第一阶段仅支持标准回测；优化器/GPU 后端会静默忽略，故显式拒绝。"""
+    strategy_kind = (config.get("live") or {}).get("strategy_kind") or "trailing_martingale"
+    for side in ("long", "short"):
+        side_cfg = (config.get("bot") or {}).get(side) or {}
+        strategy_cfg = side_cfg.get("strategy") or {}
+        close_cfg = ((strategy_cfg.get(strategy_kind) or {}).get("close")) or {}
+        try:
+            markup = float(close_cfg.get("per_lot_tp_markup_pct", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            markup = 0.0
+        if markup > 0.0:
+            raise ValueError(
+                "per_lot_tp_markup_pct > 0 is not supported by optimizer/GPU backends; "
+                f"set bot.{side}.strategy.{strategy_kind}.close.per_lot_tp_markup_pct to 0."
+            )
+
+
 def validate_optimizer_effective_configs(config: dict) -> None:
     """Validate exact finalized optimizer boundary configs before backend work."""
 
@@ -307,6 +325,7 @@ def validate_optimizer_effective_configs(config: dict) -> None:
         # Validate the finalized candidate itself. Search bounds were checked
         # while building its shape; reapplying them here would undo runtime pins.
         effective["optimize"]["bounds"] = {}
+        _reject_per_lot_tp_for_optimizer(effective)
         validate_config(
             effective,
             raw_optimize=effective.get("optimize", {}),
