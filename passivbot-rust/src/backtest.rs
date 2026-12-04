@@ -595,9 +595,6 @@ pub struct Backtest<'a> {
     current_step: usize,
     positions: Positions,
     open_orders: OpenOrders,
-    /// 回测维护的逐笔止盈单（每币每侧），即当前挂在场上的每笔水下加仓的独立止盈单。
-    per_lot_tp_orders_long: Vec<Vec<Order>>,
-    per_lot_tp_orders_short: Vec<Vec<Order>>,
     trailing_prices: TrailingPrices,
     pnl_cumsum_running: f64,
     pnl_cumsum_max: f64,
@@ -1477,7 +1474,6 @@ impl<'a> Backtest<'a> {
                         strategy_params: None,
                         parsed_strategy_params: Some(self.strategy_params[idx].long),
                         runtime_budget: Some(self.runtime_budget[idx].long.clone()),
-                        per_lot_tp_orders: self.per_lot_tp_orders_long[idx].clone(),
                     },
                     short: orchestrator::SymbolSideInput {
                         mode: mode_short,
@@ -1490,7 +1486,6 @@ impl<'a> Backtest<'a> {
                         strategy_params: None,
                         parsed_strategy_params: Some(self.strategy_params[idx].short),
                         runtime_budget: Some(self.runtime_budget[idx].short.clone()),
-                        per_lot_tp_orders: self.per_lot_tp_orders_short[idx].clone(),
                     },
                 }
             })
@@ -1617,9 +1612,6 @@ impl<'a> Backtest<'a> {
             sym.long.last_increase_fill_timestamp_ms = self.last_increase_fill_timestamp_long[idx];
             sym.short.last_increase_fill_timestamp_ms =
                 self.last_increase_fill_timestamp_short[idx];
-            // 逐笔止盈单：每个周期把回测维护的挂单重新喂给 orchestrator。
-            sym.long.per_lot_tp_orders = self.per_lot_tp_orders_long[idx].clone();
-            sym.short.per_lot_tp_orders = self.per_lot_tp_orders_short[idx].clone();
 
             sym.long.runtime_budget = Some(self.runtime_budget[idx].long.clone());
             sym.short.runtime_budget = Some(self.runtime_budget[idx].short.clone());
@@ -2149,8 +2141,6 @@ impl<'a> Backtest<'a> {
             warmup_bars,
             current_step: 0,
             open_orders: OpenOrders::new(n_coins),
-            per_lot_tp_orders_long: vec![Vec::new(); n_coins],
-            per_lot_tp_orders_short: vec![Vec::new(); n_coins],
             trailing_prices: TrailingPrices::new(n_coins),
             pnl_cumsum_running: 0.0,
             pnl_cumsum_max: 0.0,
@@ -2578,20 +2568,6 @@ impl<'a> Backtest<'a> {
         self.balance.btc_total_balance = self.balance.usd_total_balance / btc_price;
         self.balance.usd_total_balance_rounded = self.balance.usd_total_balance;
         self.btc_collateral_initialized = true;
-    }
-
-    /// 逐笔止盈 mark-up；非 trailing_martingale 或未配置时返回 0（关闭）。
-    #[inline]
-    fn per_lot_tp_markup(&self, idx: usize, pside: usize) -> f64 {
-        let strategy = match pside {
-            LONG => &self.strategy_params[idx].long,
-            SHORT => &self.strategy_params[idx].short,
-            _ => return 0.0,
-        };
-        match strategy {
-            StrategyParams::TrailingMartingale(params) => params.close.per_lot_tp_markup_pct,
-            _ => 0.0,
-        }
     }
 
     #[inline(always)]
@@ -3187,18 +3163,6 @@ impl<'a> Backtest<'a> {
         } else {
             self.positions.long[idx].size = new_psize;
         }
-        // 逐笔止盈单成交后从挂单列表移除；仓位归零则整体清空。
-        if matches!(close_fill.order_type, OrderType::ClosePerLotLong) {
-            if let Some(pos) = self.per_lot_tp_orders_long[idx]
-                .iter()
-                .position(|o| o.order_type == OrderType::ClosePerLotLong)
-            {
-                self.per_lot_tp_orders_long[idx].remove(pos);
-            }
-        }
-        if new_psize == 0.0 {
-            self.per_lot_tp_orders_long[idx].clear();
-        }
         let timestamp_ms = self.first_timestamp_ms + (k as u64) * self.interval_ms;
         let wallet_exposure = if new_psize != 0.0 {
             calc_wallet_exposure(
@@ -3302,18 +3266,6 @@ impl<'a> Backtest<'a> {
         } else {
             self.positions.short[idx].size = new_psize;
         }
-        // 逐笔止盈单成交后从挂单列表移除；仓位归零则整体清空。
-        if matches!(order.order_type, OrderType::ClosePerLotShort) {
-            if let Some(pos) = self.per_lot_tp_orders_short[idx]
-                .iter()
-                .position(|o| o.order_type == OrderType::ClosePerLotShort)
-            {
-                self.per_lot_tp_orders_short[idx].remove(pos);
-            }
-        }
-        if new_psize == 0.0 {
-            self.per_lot_tp_orders_short[idx].clear();
-        }
         let timestamp_ms = self.first_timestamp_ms + (k as u64) * self.interval_ms;
         let wallet_exposure = if new_psize != 0.0 {
             calc_wallet_exposure(
@@ -3384,8 +3336,6 @@ impl<'a> Backtest<'a> {
             balance_after,
         );
 
-        let prev_size = self.positions.long[idx].size;
-        let prev_price = self.positions.long[idx].price;
         let (new_psize, new_pprice) = calc_new_psize_pprice(
             self.positions.long[idx].size,
             self.positions.long[idx].price,
@@ -3395,23 +3345,6 @@ impl<'a> Backtest<'a> {
         );
         self.positions.long[idx].size = new_psize;
         self.positions.long[idx].price = new_pprice;
-
-        // 逐笔止盈：只对“已有仓位、且本次加仓成交价低于既有均价”的成交生成独立止盈单。
-        let markup = self.per_lot_tp_markup(idx, LONG);
-        if markup > 0.0 && prev_size != 0.0 && exec.price < prev_price {
-            let price_step = self.exchange_params_list[idx].price_step;
-            let mut price = round_up(exec.price * (1.0 + markup), price_step);
-            if price <= exec.price {
-                price = round_up(exec.price, price_step) + price_step;
-            }
-            if price.is_finite() && price > 0.0 {
-                self.per_lot_tp_orders_long[idx].push(Order {
-                    qty: -order.qty.abs(),
-                    price,
-                    order_type: OrderType::ClosePerLotLong,
-                });
-            }
-        }
         let timestamp_ms = self.first_timestamp_ms + (k as u64) * self.interval_ms;
         let wallet_exposure = if new_psize != 0.0 {
             calc_wallet_exposure(
@@ -3477,8 +3410,6 @@ impl<'a> Backtest<'a> {
             balance_before,
             balance_after,
         );
-        let prev_size = self.positions.short[idx].size;
-        let prev_price = self.positions.short[idx].price;
         let (new_psize, new_pprice) = calc_new_psize_pprice(
             self.positions.short[idx].size,
             self.positions.short[idx].price,
@@ -3488,23 +3419,6 @@ impl<'a> Backtest<'a> {
         );
         self.positions.short[idx].size = new_psize;
         self.positions.short[idx].price = new_pprice;
-
-        // 逐笔止盈：只对“已有仓位、且本次加仓成交价高于既有均价”的成交生成独立止盈单。
-        let markup = self.per_lot_tp_markup(idx, SHORT);
-        if markup > 0.0 && prev_size != 0.0 && exec.price > prev_price {
-            let price_step = self.exchange_params_list[idx].price_step;
-            let mut price = round_dn(exec.price * (1.0 - markup), price_step);
-            if price >= exec.price {
-                price = round_dn(exec.price, price_step) - price_step;
-            }
-            if price.is_finite() && price > 0.0 {
-                self.per_lot_tp_orders_short[idx].push(Order {
-                    qty: order.qty.abs(),
-                    price,
-                    order_type: OrderType::ClosePerLotShort,
-                });
-            }
-        }
         let wallet_exposure = if new_psize != 0.0 {
             calc_wallet_exposure(
                 self.exchange_params_list[idx].c_mult,
@@ -4933,207 +4847,6 @@ mod tests {
     use crate::types::EquityHardStopLossConfig;
     use ndarray::{Array1, Array3};
     use std::fs;
-
-    /// 构造一个最小可用的回测实例，仅用于逐笔止盈单测。
-    fn make_per_lot_bt() -> Backtest<'static> {
-        let hlcvs = Box::leak(Box::new(
-            Array3::from_shape_vec(
-                (2, 1, 4),
-                vec![
-                    101.0, 99.0, 100.0, 1.0, //
-                    101.0, 99.0, 100.0, 1.0,
-                ],
-            )
-            .unwrap(),
-        ));
-        let btc_usd_prices = Box::leak(Box::new(Array1::from_vec(vec![20_000.0, 20_000.0])));
-
-        let mut bp_pair = BotParamsPair::default();
-        bp_pair.long.n_positions = 1;
-        bp_pair.long.total_wallet_exposure_limit = 1.0;
-        bp_pair.long.ema_span_0 = 10.0;
-        bp_pair.long.ema_span_1 = 20.0;
-        bp_pair.short.n_positions = 1;
-        bp_pair.short.total_wallet_exposure_limit = 1.0;
-        bp_pair.short.ema_span_0 = 10.0;
-        bp_pair.short.ema_span_1 = 20.0;
-
-        let backtest_params = BacktestParams {
-            starting_balance: 1000.0,
-            maker_fee: 0.0002,
-            taker_fee: 0.00099,
-            coins: vec!["TEST".to_string()],
-            active_coin_indices: None,
-            first_timestamp_ms: 0,
-            requested_start_timestamp_ms: 0,
-            first_valid_indices: vec![0],
-            last_valid_indices: vec![1],
-            warmup_minutes: vec![0],
-            trade_start_indices: vec![0],
-            global_warmup_bars: 0,
-            btc_collateral_cap: 0.0,
-            btc_collateral_ltv_cap: None,
-            metrics_only: true,
-            hsl_detailed_report: false,
-            skip_btc_analysis: false,
-            filter_by_min_effective_cost: false,
-            dynamic_wel_by_tradability: true,
-            hedge_mode: true,
-            max_realized_loss_pct: 1.0,
-            pnls_max_lookback_days: 30.0,
-            liquidation_threshold: 0.05,
-            equity_hard_stop_loss: EquityHardStopLossConfig::default(),
-            market_orders_allowed: false,
-            market_order_near_touch_threshold: 0.001,
-            market_order_slippage_pct: 0.0,
-            limit_order_fill_buffer_pct: 0.0,
-            forager_score_hysteresis_pct: 0.0,
-            candle_interval_minutes: 1,
-        };
-
-        Backtest::new(
-            hlcvs.view(),
-            btc_usd_prices.view(),
-            vec![bp_pair],
-            vec![ExchangeParams::default()],
-            &backtest_params,
-        )
-    }
-
-    fn tm_strategy_with_per_lot_markup(markup: f64) -> StrategyParams {
-        StrategyParams::TrailingMartingale(TrailingMartingaleParams {
-            close: TrailingMartingaleCloseParams {
-                per_lot_tp_markup_pct: markup,
-                ..Default::default()
-            },
-            ..Default::default()
-        })
-    }
-
-    fn per_lot_fill_exec(price: f64) -> OrderFillExecution {
-        OrderFillExecution {
-            price,
-            fee_rate: 0.0,
-            liquidity: "maker",
-        }
-    }
-
-    #[test]
-    fn per_lot_tp_created_for_underwater_long_add() {
-        let mut bt = make_per_lot_bt();
-        bt.strategy_params[0].long = tm_strategy_with_per_lot_markup(0.01);
-        bt.positions.long[0] = Position {
-            size: 1.0,
-            price: 100.0,
-        };
-        let order = Order {
-            qty: 1.0,
-            price: 90.0,
-            order_type: OrderType::EntryGridNormalLong,
-        };
-        bt.process_entry_fill_long(1, 0, &order, per_lot_fill_exec(90.0));
-
-        assert_eq!(bt.per_lot_tp_orders_long[0].len(), 1);
-        let o = bt.per_lot_tp_orders_long[0][0];
-        assert_eq!(o.order_type, OrderType::ClosePerLotLong);
-        assert!((o.qty + 1.0).abs() < 1e-12);
-        assert!(o.price >= 90.0 * 1.01 - 1e-9);
-        assert!(o.price > 90.0);
-    }
-
-    #[test]
-    fn per_lot_tp_skipped_when_add_is_not_underwater_or_markup_zero() {
-        // 成交价高于既有均价：不生成。
-        let mut bt = make_per_lot_bt();
-        bt.strategy_params[0].long = tm_strategy_with_per_lot_markup(0.01);
-        bt.positions.long[0] = Position {
-            size: 1.0,
-            price: 95.0,
-        };
-        let order = Order {
-            qty: 1.0,
-            price: 96.0,
-            order_type: OrderType::EntryGridNormalLong,
-        };
-        bt.process_entry_fill_long(1, 0, &order, per_lot_fill_exec(96.0));
-        assert!(bt.per_lot_tp_orders_long[0].is_empty());
-
-        // markup 为 0：即使水下也不生成。
-        let mut bt = make_per_lot_bt();
-        bt.strategy_params[0].long = tm_strategy_with_per_lot_markup(0.0);
-        bt.positions.long[0] = Position {
-            size: 1.0,
-            price: 100.0,
-        };
-        let order = Order {
-            qty: 1.0,
-            price: 90.0,
-            order_type: OrderType::EntryGridNormalLong,
-        };
-        bt.process_entry_fill_long(1, 0, &order, per_lot_fill_exec(90.0));
-        assert!(bt.per_lot_tp_orders_long[0].is_empty());
-    }
-
-    #[test]
-    fn per_lot_tp_skipped_for_first_entry() {
-        let mut bt = make_per_lot_bt();
-        bt.strategy_params[0].long = tm_strategy_with_per_lot_markup(0.01);
-        let order = Order {
-            qty: 1.0,
-            price: 90.0,
-            order_type: OrderType::EntryInitialNormalLong,
-        };
-        bt.process_entry_fill_long(1, 0, &order, per_lot_fill_exec(90.0));
-        assert!(bt.per_lot_tp_orders_long[0].is_empty());
-    }
-
-    #[test]
-    fn per_lot_tp_removed_on_fill_and_cleared_when_flat() {
-        let mut bt = make_per_lot_bt();
-        bt.strategy_params[0].long = tm_strategy_with_per_lot_markup(0.01);
-        bt.positions.long[0] = Position {
-            size: 1.0,
-            price: 100.0,
-        };
-        bt.per_lot_tp_orders_long[0].push(Order {
-            qty: -1.0,
-            price: 90.9,
-            order_type: OrderType::ClosePerLotLong,
-        });
-        let close = Order {
-            qty: -1.0,
-            price: 90.9,
-            order_type: OrderType::ClosePerLotLong,
-        };
-        bt.process_close_fill_long(1, 0, &close, per_lot_fill_exec(90.9))
-            .unwrap();
-
-        assert!(bt.per_lot_tp_orders_long[0].is_empty());
-        assert_eq!(bt.positions.long[0].size, 0.0);
-    }
-
-    #[test]
-    fn per_lot_tp_created_for_underwater_short_add() {
-        let mut bt = make_per_lot_bt();
-        bt.strategy_params[0].short = tm_strategy_with_per_lot_markup(0.01);
-        bt.positions.short[0] = Position {
-            size: -1.0,
-            price: 100.0,
-        };
-        let order = Order {
-            qty: -1.0,
-            price: 110.0,
-            order_type: OrderType::EntryGridNormalShort,
-        };
-        bt.process_entry_fill_short(1, 0, &order, per_lot_fill_exec(110.0));
-
-        assert_eq!(bt.per_lot_tp_orders_short[0].len(), 1);
-        let o = bt.per_lot_tp_orders_short[0][0];
-        assert_eq!(o.order_type, OrderType::ClosePerLotShort);
-        assert!((o.qty - 1.0).abs() < 1e-12);
-        assert!(o.price <= 110.0 * 0.99 + 1e-9);
-        assert!(o.price < 110.0);
-    }
 
     fn tm_params_for_ema_tests(bot_params: &BotParams) -> TrailingMartingaleParams {
         TrailingMartingaleParams {

@@ -80,8 +80,6 @@ pub struct TrailingMartingaleCloseParams {
     pub retracement_base_pct: f64,
     pub retracement_volatility_1h_weight: f64,
     pub retracement_volatility_1m_weight: f64,
-    /// 逐笔止盈 mark-up（小数）。<=0 关闭；仅回测生效。
-    pub per_lot_tp_markup_pct: f64,
 }
 
 impl TrailingMartingaleParams {

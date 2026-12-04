@@ -53,7 +53,7 @@ mod core {
         StrategySide,
     };
     use crate::types::{
-        BotParams, BotParamsPair, EMABands, ExchangeParams, Order, OrderBook, OrderType, Position,
+        BotParams, BotParamsPair, EMABands, ExchangeParams, OrderBook, OrderType, Position,
         RuntimeBudgetState, RuntimeOrderContext, StateParams, TrailingPriceBundle,
         TwelEnforcerPolicy,
     };
@@ -414,11 +414,6 @@ mod core {
         pub parsed_strategy_params: Option<crate::strategies::StrategyParams>,
         #[serde(default)]
         pub runtime_budget: Option<RuntimeBudgetState>,
-        /// 逐笔止盈单：回测层维护的、每笔水下加仓对应的只减不增止盈单。
-        /// 由 orchestrator 并入本周期理想平仓，再由既有 trim/gate 统一裁剪。
-        /// 实盘第一阶段恒为空。
-        #[serde(default)]
-        pub per_lot_tp_orders: Vec<Order>,
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -624,8 +619,6 @@ mod core {
                 | ClosePanicShort
                 | CloseAutoReduceWelShort
                 | CloseEmaAnchorShort
-                | ClosePerLotLong
-                | ClosePerLotShort
         )
     }
 
@@ -759,13 +752,6 @@ mod core {
         order_book: &OrderBook,
         symbol_bot_params: Option<&BotParams>,
     ) -> bool {
-        // 逐笔止盈单必须作为限价单挂在自己的目标价，避免被近盘口市场执行提前成交。
-        if matches!(
-            order.order_type,
-            OrderType::ClosePerLotLong | OrderType::ClosePerLotShort
-        ) {
-            return false;
-        }
         if is_panic_close_order_type(order.order_type) {
             let params = symbol_bot_params.unwrap_or(match order.pside {
                 PositionSide::Long => &global.global_bot_params.long,
@@ -2750,40 +2736,6 @@ mod core {
         }
     }
 
-    /// 把 `SymbolSideInput.per_lot_tp_orders` 并入该侧本周期理想平仓。
-    /// 仅在允许普通平仓、且非 panic 的持仓上叠加；无论策略本周期是否想平仓，
-    /// 已挂的逐笔止盈单都要继续保留，交给策略平仓一起参与后续 trim/gate。
-    fn merge_per_lot_tp_orders(
-        input: &OrchestratorInput,
-        per_side: &mut [Option<PerSymbolOrders>],
-        pside: PositionSide,
-    ) {
-        for s in per_side.iter_mut().filter_map(|value| value.as_mut()) {
-            if s.pos.size == 0.0 || matches!(s.mode, TradingMode::Panic | TradingMode::Manual) {
-                continue;
-            }
-            let Some(symbol) = input.symbols.get(s.symbol_idx) else {
-                continue;
-            };
-            let orders = match pside {
-                PositionSide::Long => &symbol.long.per_lot_tp_orders,
-                PositionSide::Short => &symbol.short.per_lot_tp_orders,
-            };
-            if orders.is_empty() {
-                continue;
-            }
-            for order in orders {
-                s.closes.push(IdealOrder {
-                    symbol_idx: s.symbol_idx,
-                    pside,
-                    qty: order.qty,
-                    price: order.price,
-                    order_type: order.order_type,
-                });
-            }
-        }
-    }
-
     fn calc_independent_wel_ideal_order(
         input: &OrchestratorInput,
         symbol: &SymbolInput,
@@ -4503,11 +4455,6 @@ mod core {
             }
         }
 
-        // 逐笔止盈：把回测层维护的逐笔止盈单并入本周期理想平仓。
-        // 这些单价格更靠近盘口，下面的 trim 会优先保留它们，并把普通均价平仓裁到剩余仓位。
-        merge_per_lot_tp_orders(input, per_long, PositionSide::Long);
-        merge_per_lot_tp_orders(input, per_short, PositionSide::Short);
-
         // Select one loss-admissible protective reducer per symbol, cap aggregate close quantity,
         // and apply the global realized-loss gate (all close types except panic).
         gate_lossy_closes_by_peak_balance(input, per_long, per_short, &mut diagnostics);
@@ -4960,7 +4907,6 @@ mod core {
                     parsed_strategy_params: None,
                     last_increase_fill_timestamp_ms: None,
                     runtime_budget: None,
-                    per_lot_tp_orders: Vec::new(),
                 },
                 short: SymbolSideInput {
                     mode: None,
@@ -4972,7 +4918,6 @@ mod core {
                     parsed_strategy_params: None,
                     last_increase_fill_timestamp_ms: None,
                     runtime_budget: None,
-                    per_lot_tp_orders: Vec::new(),
                 },
             }
         }

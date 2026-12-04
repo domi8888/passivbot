@@ -233,14 +233,6 @@ const TRAILING_MARTINGALE_PARAM_SEEDS: &[NestedParamSeed] = &[
         long_bounds: &[0.01, 80.0, 0.01],
         short_bounds: &[0.01, 70.0, 0.01],
     },
-    NestedParamSeed {
-        name: "close_per_lot_tp_markup_pct",
-        path: &["close", "per_lot_tp_markup_pct"],
-        long_default: 0.0,
-        short_default: 0.0,
-        long_bounds: &[0.0, 0.05, 0.0001],
-        short_bounds: &[0.0, 0.05, 0.0001],
-    },
 ];
 
 const TRAILING_GRID_V7_PARAM_SEEDS: &[NestedParamSeed] = &[

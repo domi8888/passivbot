@@ -907,7 +907,6 @@ mod tests {
             retracement_base_pct: 0.0,
             retracement_volatility_1h_weight: 0.0,
             retracement_volatility_1m_weight: 0.0,
-            per_lot_tp_markup_pct: 0.0,
         }
     }
 

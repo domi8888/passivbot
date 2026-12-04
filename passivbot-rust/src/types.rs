@@ -696,9 +696,6 @@ pub enum OrderType {
     CloseEmaAnchorLong = 27,
     EntryEmaAnchorShort = 28,
     CloseEmaAnchorShort = 29,
-    // 逐笔止盈：为某一笔水下加仓单独挂的只减不增止盈单
-    ClosePerLotLong = 30,
-    ClosePerLotShort = 31,
 
     Empty = 65535,
 }
@@ -735,7 +732,6 @@ impl OrderType {
                 | ClosePanicLong
                 | EntryEmaAnchorLong
                 | CloseEmaAnchorLong
-                | ClosePerLotLong
         )
     }
 
@@ -782,8 +778,6 @@ impl OrderType {
                 | CloseAutoReduceWelShort
                 | CloseEmaAnchorLong
                 | CloseEmaAnchorShort
-                | ClosePerLotLong
-                | ClosePerLotShort
         )
     }
 }
