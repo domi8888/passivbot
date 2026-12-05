@@ -1954,6 +1954,12 @@ def _build_monitor_trailing_section(
                 )
                 if close_payload is not None:
                     side_payload["close"] = close_payload
+            # bot 自报的加仓冷却：时长由 Rust 算、锚点由成交流重建，看盘直接用
+            cooldown = (
+                (getattr(self, "_entry_cooldown_state", {}) or {}).get(symbol, {}) or {}
+            ).get(pside)
+            if isinstance(cooldown, dict) and cooldown:
+                side_payload["cooldown"] = dict(cooldown)
             if "entry" in side_payload or "close" in side_payload:
                 symbol_payload[pside] = side_payload
         if symbol_payload:

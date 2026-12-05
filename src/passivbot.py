@@ -1735,6 +1735,8 @@ class Passivbot:
         self._entry_cooldown_pos_increase_detected_ts: dict[str, dict[str, int]] = {}
         self._entry_cooldown_delta_guard_last_log_ms: dict[tuple[str, str], int] = {}
         self._entry_cooldown_delta_guard_log_interval_ms = 60_000
+        # 精确冷却时长 + 锚点，每轮由 _record_entry_cooldown_state 刷新，供 monitor 快照取用
+        self._entry_cooldown_state: dict[str, dict[str, dict]] = {}
         # Connector-classified, RAM-only venue suspensions. These intentionally
         # reset on process restart so a restarted bot immediately rechecks the
         # exchange instead of inheriting stale local availability state.
@@ -13463,6 +13465,72 @@ class Passivbot:
                     out[symbol][pside] = max(candidates)
         return out
 
+    def _record_entry_cooldown_state(
+        self,
+        input_dict: dict,
+        input_json: str,
+        anchors: dict,
+        idx_to_symbol: dict,
+    ) -> None:
+        """把 Rust 算好的精确冷却时长和锚点合成一份，供 monitor 快照直接取用。
+
+        时长只在 Rust 里算（entry_cooldown::effective_duration），这边用
+        entry_cooldown_durations_json 问一次同样的输入，避免 Python 侧重写公式后漂移。
+        任何一步失败都只是让快照缺这块，不影响下单。
+        """
+        state: dict[str, dict[str, dict]] = {}
+        try:
+            symbols = input_dict.get("symbols") or []
+            adaptive = any(
+                any(
+                    ((item.get(side) or {}).get("bot_params") or {})
+                    .get("entry_cooldown_weights_minutes", {})
+                    .values()
+                )
+                or ((item.get(side) or {}).get("bot_params") or {}).get(
+                    "entry_cooldown_min_duration_minutes", 0
+                )
+                != 0
+                or ((item.get(side) or {}).get("bot_params") or {}).get(
+                    "entry_cooldown_max_duration_minutes"
+                )
+                is not None
+                for item in symbols
+                for side in ("long", "short")
+            )
+            if not adaptive:
+                self._entry_cooldown_state = {}
+                return
+            durations = json.loads(pbr.entry_cooldown_durations_json(input_json))
+            now_ms = int(utc_ms())
+            for item in symbols:
+                symbol = idx_to_symbol.get(int(item.get("symbol_idx", -1)))
+                if not symbol:
+                    continue
+                side_out: dict[str, dict] = {}
+                for pside in ("long", "short"):
+                    minutes = durations.get(f'{item.get("symbol_idx")}:{pside}')
+                    anchor = (anchors.get(symbol) or {}).get(pside)
+                    if minutes is None or anchor is None:
+                        continue
+                    # 与 Rust 的 is_active 对齐：延迟按 ceil(minutes × 60000)
+                    expires = int(anchor) + math.ceil(float(minutes) * 60_000.0)
+                    side_out[pside] = {
+                        "anchor_ts_ms": int(anchor),
+                        "duration_minutes": float(minutes),
+                        "expires_ts_ms": int(expires),
+                        "active": bool(now_ms < expires),
+                        "remaining_minutes": round(
+                            max(0.0, (expires - now_ms) / 60_000.0), 2
+                        ),
+                    }
+                if side_out:
+                    state[symbol] = side_out
+        except Exception as exc:  # noqa: BLE001
+            logging.debug("[risk] entry cooldown state unavailable: %s", exc)
+            state = {}
+        self._entry_cooldown_state = state
+
     def _log_realized_loss_gate_blocks(
         self, out: dict, idx_to_symbol: dict[int, str]
     ) -> None:
@@ -18211,6 +18279,9 @@ class Passivbot:
             input_dict["balance_raw"], input_dict["balance"]
         )
         input_json = json.dumps(input_dict)
+        self._record_entry_cooldown_state(
+            input_dict, input_json, last_increase_fill_timestamps, idx_to_symbol
+        )
         rust_call_id = self._next_live_event_remote_call_id("rust")
         orchestrator_started_ms = int(utc_ms())
         input_hash = payload_hash_raw(input_json)
