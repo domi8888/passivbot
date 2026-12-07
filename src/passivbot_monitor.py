@@ -367,7 +367,9 @@ def _monitor_fill_payload(self, event) -> dict:
         "qty": float(getattr(event, "qty", 0.0) or 0.0),
         "price": float(getattr(event, "price", 0.0) or 0.0),
         "pnl": float(getattr(event, "pnl", 0.0) or 0.0),
-        "fee": float(getattr(event, "fee", 0.0) or 0.0),
+        # FillEvent 的手续费字段是 fee_paid（quote 币种已付费，符号为负），
+        # 没有 fee 属性；写 fee 会恒为 0。保留 fee key 兼容下游，值取 fee_paid 绝对值。
+        "fee": abs(float(getattr(event, "fee_paid", 0.0) or 0.0)),
         "pb_order_type": str(getattr(event, "pb_order_type", "") or "").lower(),
         "client_order_id": getattr(event, "client_order_id", None),
         "source_ids": list(getattr(event, "source_ids", []) or []),
