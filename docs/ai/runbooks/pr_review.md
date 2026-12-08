@@ -1,122 +1,97 @@
-# Pull Request Review Runbook
+# 拉取请求审查操作手册
 
-Use this for repository-owned semantic review. Read `AGENTS.md`, `../principles.md`,
-`../validation.md`, and the subsystem contracts routed by `../README.md`.
+用于仓库自身的语义审查。阅读 `AGENTS.md`、`../principles.md`、`../validation.md`，以及
+`../README.md` 路由到的子系统契约。
 
-Review does not authorize code changes unless the user explicitly asks for implementation.
-Follow the authority and network boundaries in `AGENTS.md` while gathering evidence and posting
-replies.
+除非用户明确要求实现，审查不授权做代码改动。在收集证据和发布回复时，遵循 `AGENTS.md` 中的权限
+与网络边界。
 
-## Review Loop
+## 审查循环
 
-For a one-time review, make one complete pass. For continuous review, use a durable scheduler that
-can resume after restarts and retain only enough compact state to identify the PR and completed
-reviews. GitHub and fetched repository refs remain authoritative.
+一次性审查时，做一次完整审查。持续审查时，使用能在重启后恢复的持久调度器，只保留足以识别 PR 和
+已完成审查的紧凑状态。GitHub 和拉取到的仓库 ref 仍是权威。
 
-The compact change detector includes PR and draft state, exact base, head, and effective merge-base
-identities, and digests of CI and review/comment metadata. Scope completed-review records by
-reviewer and those identities, preserving the decision. Do not persist credentials, full comments,
-diffs, test output, or exchange data.
+紧凑的变更检测器包括 PR 和草稿状态、精确的 base、head 和有效 merge-base 标识，以及 CI 与审查/
+评论元数据的摘要。按审查者及这些标识划定已完成审查记录的归属范围，并保留决策。不要持久化凭据、
+完整评论、diff、测试输出或交易所数据。
 
-- Discover the current base and head from live PR metadata. Default-branch loops discover the
-  repository's current default branch rather than hardcoding a historical target.
-- Review ready PRs when they are new, their head, base, or effective merge base changes, re-review is
-  requested, or new evidence invalidates an earlier conclusion. Do not review drafts unless
-  requested.
-- A review applies to its exact base, head, and effective merge base. Do not duplicate reviews when
-  those identities are unchanged, and do not treat CI-only updates as a reason to repeat semantic
-  review.
-- After interruption or a transient failure, reconcile live PR metadata and continue with bounded
-  retry rather than relying on stale state.
+- 从实时 PR 元数据中发现当前 base 和 head。默认分支循环应发现仓库当前的默认分支，而不是硬编码
+  历史目标。
+- 当 PR 是新的，或 head、base、有效 merge-base 发生变化，或请求重新审查，或新证据使先前结论
+  失效时，审查就绪的 PR。除非被要求，否则不审查草稿。
+- 一次审查适用于其精确的 base、head 和有效 merge-base。当这些标识未变化时，不要重复审查，也不要
+  把仅 CI 更新当作重复语义审查的理由。
+- 中断或瞬时失败后，应核对实时 PR 元数据，并以有界重试继续，而不是依赖过期状态。
 
-## Review
+## 审查
 
-1. Fetch the current base and PR head, compute their effective merge base, and review from a clean
-   checkout or worktree.
-2. Review the complete target-relative change, its relevant callers and consumers, and any material
-   restart or failure behavior.
-3. Apply the routed contracts and choose proportionate validation from `../validation.md`. Check CI
-   and mergeability, but do not treat CI as a substitute for review.
-4. Distinguish defects introduced by the PR from failures already present on the target branch or
-   caused by the environment.
-5. Report actionable findings first with exact locations, evidence, impact, and a credible fix.
-   Avoid style-only findings unless they affect correctness or maintainability.
+1. 拉取当前 base 和 PR head，计算有效 merge-base，并在干净的检出或 worktree 中审查。
+2. 审查完整的、相对于目标的变更，其相关调用方和消费方，以及任何重要的重启或失败行为。
+3. 应用被路由的契约，并按 `../validation.md` 选择相称的验证方式。检查 CI 和可合并性，但不要把
+   CI 当作审查的替代。
+4. 区分 PR 引入的缺陷与目标分支上已存在的失败或环境导致的失败。
+5. 优先报告可操作的发现，包含精确位置、证据、影响和可信的修复方案。避免纯风格发现，除非它们会
+   影响正确性或可维护性。
 
-## Review Feedback Adjudication
+## 审查反馈裁决
 
-Use the standing PR-reply authority and its exceptions in
-[`AGENTS.md`](../../../AGENTS.md#working-and-validation). The procedure below governs how to
-address review feedback within that authority.
+使用 [`AGENTS.md`](../../../AGENTS.md#工作与验证) 中的常设 PR 回复权限及其例外。以下流程规定在该
+权限范围内如何处理审查反馈。
 
-Do not silently treat disputed reviewer feedback as addressed. When an agent disagrees with a
-finding:
+不要把有争议的审查者反馈静默视为已处理。当 agent 不同意某个发现时：
 
-1. Reply in the original review thread before moving on. State the decision, cite the exact code
-   and governing contract, explain the regression or authority violation the recommendation would
-   introduce, and identify the narrowest contract-preserving alternative when one exists.
-2. Explicitly ask the reviewer to reconsider or provide counter-evidence. A private agent note or
-   local classification is not a substitute for this visible exchange.
-3. Leave the thread unresolved while the reviewer has an opportunity to respond. Do not resolve it
-   in the same action as the disagreement reply.
-4. Re-evaluate new evidence rather than repeating the prior conclusion. Resolve only after the
-   reviewer acknowledges the rationale, a new exact-head review explicitly clears the dispute, or
-   the user makes the final adjudication after the reviewer was asked to reconsider.
+1. 在继续之前，先在原审查线程中回复。说明决策，引用精确代码和支配性契约，解释该建议会引入的
+   回归或权限违规，并指出存在的、最窄的契约保持方案。
+2. 明确请求审查者重新考虑或提供反证。私下的 agent 笔记或本地分类不能替代这种可见交流。
+3. 在审查者有机会回应期间，保持线程未解决。不要在与分歧回复相同的动作中解决它。
+4. 重新评估新证据，而不是重复先前的结论。只有在审查者认可理由、新的精确 head 审查明确清除争议，
+   或审查者被请求重新考虑后由用户做最终裁决时，才解决线程。
 
-If a public reply is not permitted under the canonical authority, draft the same evidence-backed
-reply and ask for authorization before posting instead of silently rejecting the finding.
-Continuous-review state may record that adjudication is pending, but it must not record the thread
-as addressed.
+如果按规范权限不允许公开回复，则起草同样有证据支持的回复，并在发布前请求授权，而不是静默驳回
+该发现。持续审查状态可以记录裁决待定，但不得把该线程记录为已处理。
 
-## Architectural Proposal Check
+## 架构提案检查
 
-Before recommending a trading-critical fix or fallback:
+在推荐交易关键修复或回退之前：
 
-1. Name the current authority for the decision: Rust intent, exchange truth, canonical input
-   readiness, reconciliation, or execution policy.
-2. Distinguish a valid empty decision from malformed producer output and unavailable input.
-3. Reject proposals that preserve, synthesize, or reinterpret strategy intent outside Rust.
-4. Check restart reproducibility and live/backtest parity under realistic live data delay, including
-   whether selection would favor whichever symbols refreshed first.
-5. Fix a hypothetical producer defect at its producer boundary. Do not add consumer-side trading
-   policy without evidence of the failure and an explicit contract authorizing that policy.
-6. Distinguish bounded schema/cross-field validation from replaying the trading engine. Do not
-   recommend duplicating Rust strategy, sizing, realized-loss, or exposure calculations in Python
-   merely to detect a hypothetical internally consistent Rust decision.
+1. 明确该决策当前的权威来源：Rust 意图、交易所事实、规范输入就绪、对账或执行策略。
+2. 区分合法的空决策、格式错误的生产者输出与不可用输入。
+3. 拒绝在 Rust 之外保留、合成或重新解释策略意图的方案。
+4. 在真实的实盘数据延迟下检查重启可复现性和实盘/回测一致性，包括选择是否会偏向先刷新的交易对。
+5. 在生产者边界修复假设性的生产者缺陷。没有失败证据和明确授权该策略的契约，不要添加消费方侧
+   交易策略。
+6. 区分有界的 schema/跨字段校验与重放交易引擎。不要仅仅为了检测假设性的、内部自洽的 Rust 决策，
+   就建议在 Python 中复制 Rust 的策略、仓位计算、已实现亏损或敞口计算。
 
-When a new head only incorporates the target branch or resolves a mechanical conflict, prior
-semantic approval may be carried forward after a focused delta review only when:
+当新 head 只是合入目标分支或解决机械冲突时，只有在以下条件下，经过聚焦的增量审查后才可以沿用先
+前的语义批准：
 
-1. The target-relative production, test, configuration, and contract diff is unchanged.
-2. Direct inspection confirms that the new commit delta is mechanical and does not change the
-   reviewed behavior.
-3. The integrated branch is mergeable and required CI is green.
-4. The review records the old and new heads, target SHA, inspected delta, validation, and reason the
-   prior approval still applies.
+1. 相对于目标的 production、测试、配置和契约 diff 未发生变化。
+2. 直接检查确认新提交的增量是机械性的，不改变已审查的行为。
+3. 集成后的分支可合并，且必需的 CI 为绿色。
+4. 审查记录新旧 head、目标 SHA、已检查的 delta、验证情况，以及先前批准仍然适用的理由。
 
-Any substantive change to code, tests, configuration, dependencies, contracts, runtime behavior,
-or documentation requires a current-head review of the affected result.
+对代码、测试、配置、依赖、契约、运行时行为或文档的任何实质性变更，都需要对受影响结果做当前
+head 审查。
 
-Re-fetch the exact base and head and recompute the effective merge base immediately before posting.
-If any identity changed, review the changed integrated result instead of publishing a stale verdict.
+发布前立即重新获取精确的 base 和 head，并重新计算有效 merge-base。如果任何标识发生变化，应审查
+变化后的集成结果，而不是发布过期的结论。
 
-## Sign-Off
+## 签署
 
-Every completed review records the reviewer identity, exact base, head, and effective merge-base
-SHAs, and decision, and ends with:
+每次完成的审查都要记录审查者身份、精确的 base、head 和有效 merge-base SHA，以及决策，并以如下
+内容结尾：
 
 ```text
 reviewed by <model/harness name>
 ```
 
-This marker records completion by that reviewer, not approval. When actionable findings remain,
-post them through the appropriate review mechanism, record a changes-requested decision, and do not
-approve. When no actionable findings remain, approve when available. A requested draft review
-remains advisory and uses `COMMENT` unless formal approval of the draft was explicitly requested.
-If self-approval is unavailable, a completed-review comment is not a formal GitHub approval.
+该标记只表示该审查者完成了审查，不代表批准。当仍有可操作的发现时，通过适当的审查机制发布它们，
+记录 changes-requested 决策，并且不要批准。当没有可操作的发现时，在可用时批准。应请求进行的草稿
+审查仍属建议性质，并使用 `COMMENT`，除非用户明确要求对该草稿正式批准。如果无法自我批准，已完成
+审查的评论不构成正式的 GitHub 批准。
 
-If semantic review is intended to be an enforced merge gate, use repository protection or a
-head-bound check; comments alone are advisory.
+如果语义审查要被当作强制的合并闸门，请使用仓库保护或绑定 head 的检查；仅评论是建议性的。
 
-Call a PR merge-ready only when the current head has the required review sign-off and required CI is
-green. A draft is not merge-ready. After a new push, review the changed result and issue a new
-sign-off for that integrated state.
+只有当当前 head 已获得所需的审查签署且必需的 CI 为绿色时，才能称 PR 为可合并。草稿不可合并。
+新推送之后，审查变化后的结果，并为该集成状态发布新的签署。

@@ -1,197 +1,155 @@
-# Trading-Critical Failure And Degradation Contract
+# 交易关键故障与降级契约
 
-This contract applies to exchange state, strategy indicators, risk inputs, fill/PnL history, order
-construction, and exchange writes. It distinguishes failure of one operation from failure of the
-whole bot.
+本契约适用于交易所状态、策略指标、风险输入、成交/PnL 历史、订单构造和交易所写入。它区分单次
+操作失败与整个机器人失败。
 
-## Failure Vocabulary
+## 失败词汇表
 
-- **propagate**: a lower layer preserves the exception and actionable context for caller policy.
-- **unavailable**: a required surface is explicitly absent or unusable; no neutral value is invented.
-- **defer**: only the affected action or order class is postponed pending required inputs.
-- **fail closed**: an action that cannot be evaluated safely is prevented.
-- **degraded**: a documented bounded fallback is active and observable.
-- **fatal**: startup or the process must stop because no safe caller policy remains.
+- **propagate（向上传播）**：下层保留异常和可操作的上下文，供调用方策略处理。
+- **unavailable（不可用）**：必需的表面明确缺失或不可用；不得编造中性值。
+- **defer（推迟）**：只推迟受影响的动作或订单类别，等待必需输入。
+- **fail closed（失败关闭）**：无法安全评估的动作被阻止。
+- **degraded（降级）**：已记录的有界回退正在生效且可观测。
+- **fatal（致命）**：启动或进程必须停止，因为不存在安全的调用方策略。
 
-“Fail loudly” means propagate, expose unavailability, or stop at the contract boundary appropriate
-to the caller. It does not mean every failed symbol fetch must crash the whole bot.
+“响亮地失败”是指传播、暴露不可用状态，或在适合调用方的契约边界停止；并不意味着每次单个交易对
+拉取失败都必须让整个机器人崩溃。
 
-## Required Behavior
+## 必需行为
 
-1. Required inputs must be complete before their consumer runs.
-2. Exchange fetch methods propagate exceptions; their callers own retry, restart, or scoped-defer
-   policy.
-3. Missing inputs block only the symbols and order classes that require them unless an
-   account-critical surface is missing.
-4. A fallback is permitted only when this contract or a task-approved feature contract defines its
-   source, bounds, observability, and tests.
-5. If an allowed fallback source is itself unavailable, fail closed or propagate according to the
-   consumer boundary.
-6. Validate a produced trading decision before downstream policy consumes it. A malformed Rust
-   ideal-order batch is fatal before reconciliation; prior ideals, actual orders, and partial output
-   are not fallbacks. When submitted inputs deterministically define an output field, validate the
-   exact result against the full input policy rather than checking only a coarse permission flag.
+1. 必需输入必须在其消费方运行前就绪。
+2. 交易所拉取方法向上传播异常；由调用方负责重试、重启或按范围推迟的策略。
+3. 缺失输入只阻塞需要它的交易对和订单类别，除非缺失的是账户关键表面。
+4. 只有在契约或经任务批准的功能契约定义了回退来源、边界、可观测性和测试时，才允许回退。
+5. 如果允许的回退来源本身不可用，则根据消费方边界失败关闭或向上传播。
+6. 在下游策略消费交易决策之前先校验它。格式错误的 Rust 理想订单批次在进入对账前即为致命错误；
+   先前的理想订单、实际订单和部分输出都不是回退。当提交的输入确定性地定义了某个输出字段时，
+   必须按完整的输入策略校验精确结果，而不是只检查一个粗粒度的许可标志。
 
-## Forbidden Patterns
+## 禁止的模式
 
-In trading-critical paths, do not:
+在交易关键路径中，不得：
 
-- swallow exceptions with `pass`, `continue`, or an ignored `return_exceptions=True` result
-- catch and return neutral defaults such as `0.0`, `None`, `{}`, `[]`, or `False` for required data
-- use `dict.get(required_key, default)` to hide a missing required configuration or input
-- pass fabricated defaults to Rust, reconciliation, a risk gate, or the executor
-- reinterpret malformed or partial Rust output as current strategy intent
-- treat a producer-echoed diagnostic as independent proof of a field that is deterministic from the
-  submitted input; validate the echo and the decision against that input
+- 用 `pass`、`continue` 或忽略 `return_exceptions=True` 的结果来吞掉异常
+- 对必需数据捕获异常后返回 `0.0`、`None`、`{}`、`[]` 或 `False` 等中性默认值
+- 用 `dict.get(required_key, default)` 掩盖缺失的必需配置或输入
+- 把编造的默认值传给 Rust、对账、风险闸门或执行器
+- 把格式错误或不完整的 Rust 输出重新解释为当前策略意图
+- 把生产者回显的诊断当作由提交输入确定性推导出的字段的独立证明；要针对该输入校验回显和决策
 
-These shapes may be valid in optional or observability-only code. Classify the consumer before
-changing a match.
+这些形态在可选代码或仅可观测性代码中可能是有效的。修改匹配项之前先对该消费方分类。
 
-## Live Action Readiness
+## 实盘动作就绪
 
-Account-critical surfaces are required before any exchange action:
+任何交易所动作之前，账户关键表面都必须是必需的：
 
-1. positions
-2. balance
-3. open orders
+1. 持仓
+2. 余额
+3. 未成交订单
 
-The reduced Rust full-position close API does not need balance to size a close: it
-accepts signed size, book, tick size and execution policy. This numerical API does
-not waive live admission requirements. HSL must derive its current decision from
-fresh account facts, including balance, before each protective write. Malformed
-or incomplete close batches are fatal.
+Rust 的简化全仓位平仓 API 不需要余额来确定平仓规模：它接受有符号仓位大小、盘口、最小变动价位
+和执行策略。这个数值 API 并不豁免实盘准入要求。HSL 在每次保护性写入之前，必须根据包括余额在内
+的最新账户事实推导当前决策。格式错误或不完整的平仓批次是致命的。
 
-Market snapshots must be fresh for the symbols acted upon. Candles and EMAs are required only for
-order classes whose strategy or risk decision consumes them. Stale flat-symbol candles must not
-block protective management of held symbols.
+市场快照对将要操作其订单的交易对必须是最新的。K 线和 EMA 仅对策略或风险决策会消费它们的
+订单类别才是必需的。已平仓交易对的过期 K 线不得阻塞持仓交易对的保护性管理。
 
-A failed urgent candle refresh is therefore an availability observation, not an account-wide
-planning barrier. Live Python may explicitly mark a symbol's known missing EMA inputs or one
-position side's trailing extrema as unavailable. Rust remains strict by default, including
-backtests, and may scope only that explicit live absence to forager selection, one-way arbitration,
-strategy, or unstuck consumers that need it. A structurally required trailing bundle paired with
-`trailing_available=false` is inert transport data and must be rejected before any consuming
-strategy branch can read it.
-CPU backtests may explicitly mark only known, incomplete RMS Forager replay windows
-as described in `features/strategy_runtime.md`; this does not relax other backtest inputs.
-Missing ordinary strategy input produces no ideal orders for the entry or close branch that
-consumes it, so normal Rust-authoritative reconciliation removes any now-stale resting orders from
-that branch. The other strategy branch, independent Rust risk reducers, and panic actions continue
-when their own inputs are complete. Malformed or non-finite producer output is never covered by
-this degradation and remains fatal. Here, producer output means the Rust ideal-order/result
-envelope. A documented live input-reader availability sentinel must be classified before its
-strategy consumer and retains only its explicitly bounded recovery and scoped-defer policies.
+因此，紧急 K 线刷新失败是一种可用性观察，不是全账户的规划屏障。实盘 Python 可以显式标记某个
+交易对已知缺失的 EMA 输入，或某个仓位方向 trailing 极值不可用。Rust 默认保持严格（包括回测），
+并且只能把这种显式的实盘缺失限定到需要它的 forager 选择、单向仲裁、策略或 unstuck 消费方。
+结构上必需的 trailing 数据包若搭配 `trailing_available=false`，属于惰性传输数据，必须在任何
+消费策略分支读取它之前被拒绝。
+CPU 回测可以按 `features/strategy_runtime.md` 所述，显式标记已知不完整的 RMS Forager 重放窗口；
+这不会放宽其他回测输入。
+缺失普通策略输入时，消费它的入场或平仓分支不会产生理想订单，因此 Rust 权威的常规对账会从该分支
+移除任何已过期的挂单。另一个策略分支、独立的 Rust 风险削减器以及 panic 动作在其自身输入完整时
+继续运行。格式错误或非有限的生产者输出永远不在此降级覆盖范围内，仍是致命的。这里的生产者输出
+指 Rust 的理想订单/结果信封。已记录的实盘输入读取器可用性哨兵必须在其策略消费方之前完成分类，
+并且只保留其明确限定的恢复策略和按范围推迟策略。
 
-For candle-dependent actions, gate on canonical strategy-input readiness rather than raw REST
-candle arrival. A proven no-trade gap may use explicitly synthesized zero-volume continuity when
-the previous close is known, overlap repair is scheduled, and the gap is within policy. Unknown
-stale tails must not be persisted or treated as verified zero-volume or zero-range history. Within
-the configured active-tail bound, an explicitly supported provisional in-memory projection may use
-flat zero-volume rows for active strategy inputs while authoritative overlap repair continues.
-Trailing-extrema reconstruction may use the same projection only for a still-open tail after dense
-post-fill coverage; it must not bridge a missing reset boundary or internal minute, and the
-projected rows must be discarded after that read so delayed authoritative highs and lows replace
-them immediately. Forager ranking quote-volume and log-range inputs for current, remote-enabled
-candidates may bridge a later-bounded internal gap when the complete gap length is within
-`live.max_active_candle_tail_gap_minutes`. This is an explicitly approximate ranking-continuity
-policy, not proof that the missing rows were fetched. The rows remain unresolved and retryable,
-are never persisted, and are replaced by delayed authoritative candles. Cache-only candidates
-remain strict across unresolved internal gaps. Existing known-gap and refresh diagnostics expose
-the underlying repair state. A compact per-symbol/metric transition diagnostic additionally marks
-when ranking-input calculation consumes bounded continuity and later resumes from authoritative
-candles; it does not retain per-span contexts or consecutive-use counters.
+对于依赖 K 线的动作，应以规范策略输入的就绪状态为闸门，而不是原始 REST K 线到达。已验证的
+无成交缺口，在已知前收盘价、重叠修复已排期且缺口在策略范围内时，可以使用显式合成的零成交量
+连续性。未知的过期尾部不得持久化，也不得当作已验证的零成交量或零振幅历史。在配置的活跃尾部
+界限内，明确支持的临时内存投影可以对活跃策略输入使用平坦的零成交量行，同时权威重叠修复继续
+进行。Trailing 极值重建只能对密集成交覆盖之后仍打开的尾部使用同一投影；它不得跨越缺失的重置
+边界或内部分钟，且投影行必须在读取后立即丢弃，用延迟到达的权威最高/最低价替换。对于当前、
+远程启用的候选交易对，forager 排名的报价成交量和振幅输入可以在完整缺口长度处于
+`live.max_active_candle_tail_gap_minutes` 之内时跨越后续有界定的内部缺口。这是明确近似性的
+排名连续性策略，不是证明缺失的行已被拉取。这些行仍处于未解决、可重试状态，永不持久化，并会被
+延迟到达的权威 K 线替换。仅缓存候选在未解决的内部缺口上保持严格。已有的已知缺口和刷新诊断会
+暴露底层修复状态。此外还有一个每交易对/指标的紧凑状态转换诊断，用于标记排名输入计算何时消费
+有界连续性、之后又从权威 K 线恢复；它不保留每个跨度的上下文或连续使用计数器。
 
-Protective panic and reduce-only actions may proceed when their own account-critical and
-symbol-scoped requirements are fresh, even if unrelated strategy surfaces are unavailable.
+保护性 panic 和 reduce-only 动作，在其自身的账户关键要求和交易对范围要求都是最新的情况下，即使
+无关策略表面不可用也可以执行。
 
-Current HSL fact availability and best-effort historical reconstruction follow
-`features/equity_hard_stop_loss.md`. Fresh current balance, positions and required marks
-remain mandatory. Historical ambiguity is reconciled by the shared Rust evaluator with
-observable approximations; it does not start a separate grace/fallback controller or
-retain a panic commitment. Current nonpositive equity is a loss signal, not missing data.
-Ordinary strategy and unrelated risk consumers retain their own required inputs.
-Malformed configuration and producer output remain fatal at their owning boundary.
+当前 HSL 事实可用性与尽力而为的历史重建遵循 `features/equity_hard_stop_loss.md`。最新的当前
+余额、持仓和必需的标记价格仍是强制要求。历史歧义由共享的 Rust 评估器通过可观测近似来调和；
+它不会启动单独的宽限/回退控制器，也不会保留 panic 承诺。当前非正权益是亏损信号，不是数据缺失。
+普通策略和无关风险消费方保留各自所需的输入。格式错误的配置和生产者在归属边界上仍是致命的。
 
-## Forager And Eligibility Inputs
+## Forager 与资格输入
 
-Flat-symbol forager candidates may remain rankable within
-`live.max_forager_candle_staleness_minutes`. Close EMA readiness may use bounded flat-close
-projection. Quote-volume and log-range ranking inputs for current, remote-enabled candidates may
-use flat zero-volume continuity for later-bounded internal gaps within
-`live.max_active_candle_tail_gap_minutes`.
-Cache-only ranking inputs instead carry forward their latest known EMA with age/source metadata;
-they do not receive invented zero tails.
-When the forager setting is unset, its budget-derived acceptable age must not be shorter than
-`live.max_active_candle_tail_gap_minutes`; the refresh budget must not silently reduce the active
-tail grace period. An explicit positive forager cap is an operator override.
+已平仓交易对的 forager 候选在 `live.max_forager_candle_staleness_minutes` 内可以保持可排名。
+平仓 EMA 就绪可以使用有界的平仓投影。对于当前、远程启用的候选交易对，报价成交量和振幅排名输入
+可以在 `live.max_active_candle_tail_gap_minutes` 内的后续有界内部缺口上使用平坦的零成交量
+连续性。仅缓存的排名输入则携带其最新已知 EMA 及年龄/来源元数据；它们不会获得编造的零尾部。
+当 forager 设置未配置时，由其预算推导出的可接受年龄不得短于
+`live.max_active_candle_tail_gap_minutes`；刷新预算不得静默缩短活跃尾部宽限期。显式的正数
+forager 上限是运维人员的覆盖设置。
 
-Candidates with no prior feature basis, non-finite carried values, or excessive feature age are
-unavailable for new entries. Do not silently rank only the subset that happened to refresh first.
-Ranking-feature absence must remain scoped to forager selection: when the exact remaining eligible
-candidate count fits the remaining slots, Rust may select those candidates without ranking and
-must not let Python turn that unused input absence into symbol-wide non-tradability or a current
-ranking-unavailable alert. Diagnostics may retain the gap as conditional until Rust reports that
-ranking was required for that side.
+没有先前特征基础、携带值非有限或特征年龄过大的候选不可用于新入场。不得静默地只对碰巧先刷新的
+子集排名。排名特征缺失必须限定在 forager 选择范围内：当剩余合格候选的确切数量恰好适合剩余槽位
+时，Rust 可以在不排名的情况下选择这些候选，并且不得让 Python 把这种未使用输入的缺失变成交易对
+级别的不可交易或当前的排名不可用告警。诊断可以将缺口保留为条件性，直到 Rust 报告该方向需要排名。
 
-Approved and ignored coin state is an entry-eligibility input. Stale or unreadable eligibility
-blocks affected initial entries but not protective management. With `auto_gs=true`, removal of a
-held coin is handled as graceful stop.
+已批准和已忽略的交易对状态是入场资格输入。过期或不可读的资格状态会阻塞受影响的初始入场，但
+不阻塞保护性管理。当 `auto_gs=true` 时，移除持仓交易对按 graceful stop 处理。
 
-## Sustained Create Failure
+## 持续创建失败
 
-Count individual create outcomes after actual transport admission, independent of the hourly
-failed-batch restart counter and event delivery. An acknowledged create or an authoritative
-open order/fill matching the exact submitted symbol and client ID clears the failure streak.
-Internal replacements of the bot preserve the streak for the current process. Cancellation
-and read outcomes do not advance or clear it. Skipped and never-submitted orders are excluded.
+在真实传输准入之后统计单次创建结果，独立于每小时的失败批次重启计数器和事件投递。已确认的创建，
+或与提交的交易对和 client ID 精确匹配的权威未成交订单/成交，会清除失败连续计数。机器人的内部
+重启会保留当前进程的连续计数。撤单和读取结果既不推进也不清除它。被跳过和从未提交的订单不计入。
 
-A failed create at least 60 minutes after the first failure is fatal if five or more creates
-have failed in the streak. An inconclusive transport result or missing acknowledgement can
-contribute after allowing up to 60 seconds for positive confirmation on the regular account
-and fill refreshes. Preserve the difference between a rejection and an unconfirmed outcome.
-Once the threshold is reached, further ambiguous attempts cannot extend that deadline.
-An exact Hyperliquid rejection of the configured API wallet on create or cancel is immediately
-fatal. Both fatal paths emit actionable execution health diagnostics and exit unsuccessfully
-after local process cleanup, bypassing internal restart.
+如果连续失败中已有五次或更多创建失败，且首次失败后至少 60 分钟时又发生一次失败创建，则为致命。
+不确定的传输结果或缺失确认，在常规账户和成交刷新上允许最多 60 秒的正向确认之后，可以计入。要
+保留拒绝与未确认结果之间的区别。一旦达到阈值，后续模糊的尝试不能再延长该截止时间。
+Hyperliquid 在创建或撤单时对已配置 API 钱包的精确拒绝会立即致命。两条致命路径都会在本地进程
+清理后发出可操作的执行健康诊断并以失败状态退出，绕过内部重启。
 
-## Fill And PnL Inputs
+## 成交与 PnL 输入
 
-Structural fill history and realized-PnL quality are separate readiness facts. Fill-dependent
-planning may use the configured lookback only when the cache proves `history_scope=all` or a
-`covered_start_ms` at or before the configured lookback start. Unknown coverage triggers observable
-refresh or deferral, never a neutral history.
+结构性成交历史和已实现 PnL 质量是独立的就绪事实。依赖成交的规划只有在缓存证明 `history_scope=all`
+或 `covered_start_ms` 不晚于配置的回看起点时，才能使用配置的回看范围。未知覆盖率会触发可观测的
+刷新或推迟，绝不会返回中性历史。
 
-Pending or degraded realized PnL blocks only enabled consumers that require authoritative PnL, such
-as operational auto-unstuck with positive total exposure, or the realized-loss gate. When
-every such consumer is disabled, proven fill history may remain ready for structural consumers
-such as fill timestamps; PnL defects remain observable and repairable but do not globally defer
-planning. Enabling a strict PnL consumer restores that requirement. HSL instead uses its
-explicit best-effort historical reconstruction contract; damaged history does not
-justify a neutral signal or indefinite protection deferral.
+待定或降级的已实现 PnL 只阻塞需要权威 PnL 的已启用消费方，例如总敞口为正时的运维自动 unstuck，
+或已实现亏损闸门。当所有这类消费方都被禁用时，已证明的成交历史可以为结构性消费方（例如成交
+时间戳）保持就绪；PnL 缺陷仍可观测、可修复，但不会全局推迟规划。启用严格的 PnL 消费方会恢复该
+要求。HSL 则使用其明确的尽力而为历史重建契约；历史损坏不构成中性信号或无限期推迟保护的理由。
 
-Corrupt or unavailable fills use bounded repair/retry and explicit degraded decisions. Valid
-manual or external exchange fills without Passivbot client IDs are exchange truth unless they
-violate an explicit ownership or safety policy.
+损坏或不可用的成交使用有界修复/重试和显式降级决策。有效的手工或外部交易所成交，如果带有非
+Passivbot 的 client ID，属于交易所事实，除非它们违反明确的归属或安全策略。
 
-## Allowed Fallback Matrix
+## 允许的回退矩阵
 
-| Input/path | Default | Allowed fallback | Required evidence |
+| 输入/路径 | 默认 | 允许的回退 | 需要证据 |
 |---|---|---|---|
-| Rust ideal-order batch | Fatal before reconciliation | None | Producer-boundary regression test |
-| Exchange fetch methods | Propagate | None in fetch method | Caller policy tests |
-| Required EMA | Unavailable/raise | Previous EMA for the same symbol/span only when explicitly implemented | `[ema]` warning, source/age/count, regression tests |
-| Risk-gating input | Fail closed | None unless explicitly approved | `[risk]` visibility and regression tests |
-| Live fill fee normalization | Best-effort contract | Quote fee → fresh conversion → exchange rate → `live.fee_pct_fallback` | Per-fill metadata, warning summary, policy tests |
-| Legacy fill-event cache | Repair or rebuild | Safe metadata repair or known exchange repair; otherwise quarantine and exchange rebuild | Backup path, startup migration tests |
-| Other required trading input | Unavailable/raise | Only a documented, approved fallback | Visibility, bounds, regression tests |
+| Rust 理想订单批次 | 对账前致命 | 无 | 生产者边界回归测试 |
+| 交易所拉取方法 | 向上传播 | 拉取方法内无回退 | 调用方策略测试 |
+| 必需 EMA | 不可用/抛异常 | 仅当显式实现时，同交易对/同跨度使用先前 EMA | `[ema]` 警告、来源/年龄/次数、回归测试 |
+| 风险闸门输入 | 失败关闭 | 除非明确批准，否则无 | `[risk]` 可见性与回归测试 |
+| 实盘成交手续费归一化 | 尽力而为契约 | 报价手续费 → 最新换算 → 交易所费率 → `live.fee_pct_fallback` | 逐笔成交元数据、警告摘要、策略测试 |
+| 旧版成交事件缓存 | 修复或重建 | 安全元数据修复或已知交易所修复；否则隔离并交易所重建 | 备份路径、启动迁移测试 |
+| 其他必需交易输入 | 不可用/抛异常 | 仅限已记录、已批准的回退 | 可见性、边界、回归测试 |
 
-Fallback visibility includes the relevant symbol/input, reason, source, age when applicable, and
-consecutive-use count.
+回退可见性包括相关交易对/输入、原因、来源、适用时的年龄，以及连续使用次数。
 
-## Tests For Any New Fallback
+## 任何新回退的测试
 
-1. The fallback activates only when the primary source is unavailable.
-2. Use is visible with bounded context.
-3. The consumer fails closed or propagates when the fallback source is unavailable.
-4. Unsafe substitutions are rejected.
-5. Recovery to the primary source does not leave decision-changing hidden state.
+1. 只有当主来源不可用时回退才激活。
+2. 使用情况以有界上下文可见。
+3. 回退来源不可用时消费方失败关闭或向上传播。
+4. 不安全的替换会被拒绝。
+5. 恢复到主来源后不会留下改变决策的隐藏状态。

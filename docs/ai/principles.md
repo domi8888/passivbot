@@ -1,98 +1,86 @@
-# Passivbot Engineering Principles
+# Passivbot 工程原则
 
-Canonical repository-wide invariants; task documents link here instead of restating them.
+全仓库的规范不变量；任务文档链接到这里，而不是重复陈述。
 
-## Architecture
+## 架构
 
-- Rust is the source of truth for order logic, strategies, risk, unstuck, backtesting, and derived
-  analysis metrics.
-- A Rust ideal-order result is atomic current intent. Validate the complete result before
-  reconciliation. Malformed output is fatal; Python must not substitute prior ideals, actual
-  orders, or a usable-looking subset.
-- Producer-boundary validation may enforce schema and compact deterministic invariants, but it must
-  not reimplement Rust's strategy, sizing, or risk engines in Python to second-guess otherwise
-  valid intent. Suspected semantic producer defects belong in Rust with Rust-side regressions.
-- Python owns orchestration, exchange I/O, configuration, data plumbing, caching, reconciliation,
-  and execution gating.
-- Live and backtest behavior must implement equivalent trading and risk contracts, not identical
-  raw-data availability. Runtime-specific readiness and bounded fallbacks require parity tests
-  against a simple shared reference contract and must not bias selection toward fresher symbols.
+- Rust 是订单逻辑、策略、风险、unstuck、回测以及派生分析指标的权威来源。
+- Rust 的理想订单结果就是原子的当前意图。在对账前必须校验完整结果。格式错误的输出是致命的；
+  Python 不得用先前的理想订单、实际订单或看似可用的子集来替代。
+- 生产者边界校验可以强制 schema 和紧凑的确定性不变量，但不得在 Python 中重新实现 Rust 的策略、
+  仓位计算或风险引擎，去质疑本来有效的意图。疑似生产者的语义缺陷应回到 Rust 处理，并附带
+  Rust 侧回归测试。
+- Python 负责编排、交易所 I/O、配置、数据管道、缓存、对账和执行闸门。
+- 实盘与回测行为必须实现等价的交易与风险契约，而不是相同的原始数据可用性。运行时特有的就绪
+  状态和有界回退需要针对一个简单的共享参考契约做一致性测试，且不得让选择偏向更新鲜的交易对。
 
-## Statelessness
+## 无状态性
 
-- Trading decisions must be reproducible after restart from exchange state and config.
-- Do not add decision-changing local state that cannot be rederived. HSL permissions and
-  cooldown are reconstructed from retained exchange facts and current configuration; no local
-  journal preserves a prior panic decision.
-- Performance caches are allowed only when cache loss, rejection, or rebuild does not change the
-  intended decision.
-- A reviewed RAM-only economy gate may reset only toward current Rust intent. It must not preserve
-  or synthesize orders, weaken readiness/risk/mode checks, or hide resets. Test reset behavior.
+- 交易决策必须在重启后能够根据交易所状态和配置复现。
+- 不得添加无法重新推导、却会改变决策的本地状态。HSL 的许可和冷却由保留的交易所事实与当前
+  配置重建；没有任何本地日志会保留先前的 panic 决策。
+- 只有当缓存丢失、被拒绝或重建不会改变预期决策时，才允许使用性能缓存。
+- 经评审的仅内存经济性闸门只能向当前 Rust 意图重置。它不得保留或合成订单、削弱就绪/风险/模式
+  检查，或隐藏重置。要测试重置行为。
 
-## Terminology And Numeric Conventions
+## 术语与数值约定
 
-- `position_side`, `pos_side`, and `pside` mean `long`/`short`; `side` and `order_side` mean
-  `buy`/`sell`.
-- `qty` and `pos_size` are signed internally. Use `abs(qty)` only at exchange boundaries requiring
-  unsigned quantities.
-- EMA spans are floats. Do not round derived spans.
-- Entries must observe effective minimum quantity.
-- Closes should observe effective minimum cost. If a position is below effective minimum quantity,
-  close quantity may equal the remaining position size.
+- `position_side`、`pos_side` 和 `pside` 表示 `long`/`short`；`side` 和 `order_side` 表示
+  `buy`/`sell`。
+- `qty` 和 `pos_size` 在内部是有符号的。只有在交易所边界要求无符号数量时才使用 `abs(qty)`。
+- EMA 跨度是浮点数。不要对派生跨度取整。
+- 入场必须遵守有效最小数量。
+- 平仓应遵守有效最小成本。如果仓位低于有效最小数量，平仓数量可以等于剩余仓位大小。
 
-## Broker Attribution
+## 经纪人归因
 
-- Broker codes and broker-agreement attribution are exchange-critical behavior.
-- Do not remove, bypass, rename, or weaken broker-code handling without explicit user approval.
-- Broker-code loading must fail visibly on missing registries, invalid data, or unknown exchanges.
-- Every relevant order request must carry the exchange-required broker field, header, or tag.
-- Attribution changes require tests at the actual CCXT or raw signed-request boundary, not merely
-  tests of local configuration values.
+- 经纪人代码和经纪人协议归因是交易所关键行为。
+- 未经用户明确批准，不得删除、绕过、重命名或削弱经纪人代码处理。
+- 经纪人代码加载在注册表缺失、数据无效或交易所未知时必须显式失败。
+- 每个相关订单请求都必须携带交易所要求的经纪人字段、请求头或标签。
+- 归因改动需要在真实的 CCXT 或原始签名请求边界做测试，而不仅仅是测试本地配置值。
 
-## Configuration Ownership
+## 配置归属
 
-Place parameters by actual consumers:
+按实际消费方放置参数：
 
-- `config.live`: consumed by live and shared with backtest/optimizer
-- `config.backtest`: simulation-only behavior
-- `config.optimize`: optimizer-only behavior
+- `config.live`：由实盘消费，并与回测/优化器共享
+- `config.backtest`：仅模拟行为
+- `config.optimize`：仅优化器行为
 
-Choose the narrowest consumer-owned surface; uncertainty does not justify `config.live`. Defaults
-belong in canonical loading/formatting; runtime consumers must not reapply them.
+选择最窄的消费方所属表面；不确定并不能成为放进 `config.live` 的理由。默认值属于规范的加载/
+格式化层；运行时消费方不得重复应用它们。
 
-## Failure Handling
+## 失败处理
 
-- Required trading inputs must never be replaced with fabricated neutral values.
-- Exchange fetch methods propagate failures to caller policy rather than silently downgrading them.
-- Any allowed fallback must be bounded, observable, and tested.
-- Use `error_contract.md` for the precise meanings of propagate, unavailable, defer, fail closed,
-  degraded, and fatal.
+- 必需的交易输入绝不能替换为编造的中性值。
+- 交易所拉取方法把失败向上传播给调用方策略，而不是静默降级。
+- 任何允许的回退都必须有界、可观测且经过测试。
+- propagate、unavailable、defer、fail closed、degraded 和 fatal 的精确含义见 `error_contract.md`。
 
-## Console Readability
+## 控制台可读性
 
-Keep console logs easy on human eyes and useful to both humans and agents: show meaningful
-changes, actions and concise summaries; suppress repetitive noise. Follow `logging_policy.md`.
+保持控制台日志对人眼友好，并且对人和 agent 都有用：展示有意义的变化、动作和简洁摘要；抑制
+重复噪音。遵循 `logging_policy.md`。
 
-Prioritize readability for JSON clearly intended for human reading or editing, such as generated
-configs and dashboard config exports. Prefer `json_utils.dump_json_streamlined` /
-`json_dumps_streamlined` (also exported by `utils`), `passivbot tool streamline-json`, or another
-suitable formatter while preserving serialization semantics. Keep ordinary JSON serialization
-for internal outputs and outputs intended mainly for tools or AI agents.
+对于明显供人阅读或编辑的 JSON（例如生成的配置和看板配置导出），优先保证可读性。优先使用
+`json_utils.dump_json_streamlined` / `json_dumps_streamlined`（也由 `utils` 导出）、
+`passivbot tool streamline-json` 或其他合适的格式化器，同时保持序列化语义不变。内部输出以及
+主要面向工具或 AI agent 的输出仍使用普通的 JSON 序列化。
 
-## Scope, Testing, And Compatibility
+## 范围、测试与兼容性
 
-- Keep changes aligned with the requested task; avoid speculative abstractions and unrelated cleanup.
-- Add targeted tests for changed behavior, edge cases, and regressions.
-- Compatibility code is for supported released-version boundaries, not intermediate development
-  iterations, unless the user explicitly requests it or a documented compatibility contract exists.
-- Add user-facing behavior changes to `../../CHANGELOG.md` under `Unreleased`.
+- 保持改动与所请求的任务一致；避免投机性抽象和无关的清理。
+- 为变更的行为、边界情况和回归添加有针对性的测试。
+- 兼容代码只用于受支持的已发布版本边界，不用于开发分支内的中间迭代，除非用户明确要求或存在
+  已记录的兼容契约。
+- 将面向用户的行为变更添加到 `../../CHANGELOG.md` 的 `Unreleased` 下。
 
-## Release Hygiene
+## 发布卫生
 
-- Treat either 50 top-level user-facing entries under `../../CHANGELOG.md` `Unreleased`, or 14 days
-  since the latest stable tag with at least 10 such entries, as an advisory release-review trigger.
-- When a trigger is reached, no release is already in progress, and the accumulated changes form a
-  coherent release, tell the maintainer and recommend the appropriate semantic version. Ask for
-  explicit permission before editing versions, cutting a branch, tagging, or publishing a release.
-- Do not interrupt incident response or live-safety work with a release prompt. Raise it at the
-  handoff instead. Follow `runbooks/release.md` for version selection, validation, and publication.
+- 以下任一情况视为建议性的发布审查触发条件：`../../CHANGELOG.md` 的 `Unreleased` 下累计 50 条
+  顶层用户可见条目，或者距离最近稳定标签已满 14 天且至少有 10 条此类条目。
+- 当触发条件达成、当前没有正在进行的发布、且累计变更构成一个连贯的发布时，告知维护者并建议
+  合适的语义化版本号。在修改版本、切分支、打标签或发布前先请求明确许可。
+- 不要用发布提示打断事故响应或实盘安全工作。改在交接时提出。版本选择、验证和发布遵循
+  `runbooks/release.md`。

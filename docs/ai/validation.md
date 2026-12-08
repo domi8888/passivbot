@@ -1,50 +1,48 @@
-# Validation And Review Matrix
+# 验证与审查矩阵
 
-Validation is proportional to the contract changed, not to the number of edited lines. Record the
-commands run, outcomes, environmental limitations, and any intentionally untested surface.
+验证的力度与所变更契约的重要程度成正比，而不是与改动行数成正比。记录所运行的命令、结果、环境
+限制，以及任何有意未测试的表面。
 
-## Minimum Matrix
+## 最低验证矩阵
 
-| Change class | Minimum validation |
+| 变更类别 | 最低验证 |
 |---|---|
-| Documentation only | Link/path/router checks; verify technical claims against current code/tests |
-| Python orchestration | Focused pytest for changed callers and failure paths; compile/lint if configured |
-| Rust strategy/order/risk | Focused Rust tests, extension rebuild/verification, Python parity tests, bounded real backtest when behaviorally relevant |
-| Exchange adapter | Offline fixtures and request-construction tests; documented exchange contract review; no authenticated calls without approval |
-| Config/schema | Loader/default/roundtrip tests, parity across every canonical default-producing surface, affected example configs, CLI parse or bounded smoke |
-| Candles/data preparation | Gap/coverage/integrity tests and a bounded local-cache or CLI smoke when performance/integration changes |
-| Fill/PnL/risk readiness | Coverage, degraded/unavailable, recovery, and restart/parity tests |
-| Logging/monitor/events | Routing, boundedness, redaction, sink-failure isolation, event-registry parity, fake-live when useful |
-| Backtest/optimizer | Focused tests plus a bounded real CLI integration smoke |
+| 仅文档 | 链接/路径/路由检查；对照当前代码/测试核实技术表述 |
+| Python 编排 | 针对变更调用方和失败路径的定向 pytest；如已配置则做编译/lint |
+| Rust 策略/订单/风险 | 定向 Rust 测试、扩展重建/校验、Python 一致性测试，行为相关时做有界真实回测 |
+| 交易所适配器 | 离线 fixture 与请求构造测试；已记录的交易所契约审查；未经批准不得发起认证调用 |
+| 配置/schema | 加载器/默认值/往返测试、所有规范默认值产出表面的一致性、受影响的示例配置、CLI 解析或有界冒烟 |
+| K 线/数据准备 | 缺口/覆盖/完整性测试，性能或集成变更时有界的本地缓存或 CLI 冒烟 |
+| 成交/PnL/风险就绪 | 覆盖、降级/不可用、恢复，以及重启/一致性测试 |
+| 日志/监控/事件 | 路由、有界性、脱敏、输出端故障隔离、事件注册表一致性、有用时做 fake-live |
+| 回测/优化器 | 定向测试加有界真实 CLI 集成冒烟 |
 
-Run broader suites when the affected dependency surface justifies them. Bare `pytest` is neither a
-universal minimum nor a substitute for a contract-specific smoke.
+当受影响的依赖面足以证明必要时，运行更广的测试套件。裸跑 `pytest` 既不是通用最低要求，也不能
+替代针对具体契约的冒烟。
 
-## Rust Extension Validation
+## Rust 扩展验证
 
-Rust-backed Python tests must use the current compiled source, not a stub or stale shadowing module.
-Follow `runbooks/rust_extension.md` to rebuild, identify the loaded ABI3/package artifact, verify its
-source fingerprint, and distinguish stub-compatible tests from tests requiring the real extension.
+依赖 Rust 的 Python 测试必须使用当前编译的源码，而不是 stub 或过期的遮蔽模块。遵循
+`runbooks/rust_extension.md` 重建、识别已加载的 ABI3/包产物、校验其源码指纹，并区分兼容 stub 的
+测试与需要真实扩展的测试。
 
-## Exchange And Network Tiers
+## 交易所与网络层级
 
-1. **Offline deterministic:** unit tests, fixtures, cached data, Rust backtests without downloads,
-   and `src/tools/run_fake_live.py` using the local `fake` exchange. Safe by default.
-2. **Public unauthenticated network:** public candles, market metadata, and explicitly
-   unauthenticated probes. State that network access will occur; observe rate limits.
-3. **Authenticated read-only:** balances, positions, open orders, private fills, account modes, and
-   any endpoint requiring keys. Requires explicit user approval.
-4. **Authenticated mutating:** bot startup, order create/cancel, leverage/margin/position-mode setup,
-   deployment, or remote process control. Requires explicit user approval and a clear target.
+1. **离线确定性**：单元测试、fixture、缓存数据、无下载的 Rust 回测，以及使用本地 `fake` 交易所的
+   `src/tools/run_fake_live.py`。默认安全。
+2. **公开未认证网络**：公开 K 线、市场元数据，以及明确无需认证的探测。说明将进行网络访问；注意
+   速率限制。
+3. **认证只读**：余额、持仓、未成交订单、私有成交、账户模式，以及任何需要密钥的端点。需要用户
+   明确批准。
+4. **认证且会变更**：机器人启动、下单/撤单、杠杆/保证金/持仓模式设置、部署或远程进程控制。需要
+   用户明确批准和清晰的目标。
 
-Testnet, demo, sandbox, and paper-trading labels do not lower the authority tier if credentials or
-account mutations are involved.
+如果涉及凭据或账户变更，测试网、演示、沙盒和模拟交易标签不会降低权限层级。
 
-## Review Method
+## 审查方法
 
-- Review the complete change against its current merge base and record base/head SHAs.
-- Trace changed behavior through direct callers and consumers.
-- Distinguish regressions introduced by the change from failures reproduced on the target branch.
-- Prefer findings about correctness, trading safety, security, operations, and maintainability over
-  style-only commentary.
-- Findings include exact locations, evidence, impact, and the narrowest credible fix.
+- 针对当前合并基审查完整变更，并记录 base/head SHA。
+- 沿直接调用方和消费方追踪变更行为。
+- 区分本次变更引入的回归与在目标分支上可复现的失败。
+- 优先关注正确性、交易安全、安全、运维和可维护性方面的发现，而不是纯风格评论。
+- 发现需包含精确位置、证据、影响，以及最窄的可靠修复方案。
