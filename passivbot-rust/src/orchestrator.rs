@@ -9241,6 +9241,19 @@ mod core {
             assert!(!long_entry_orders_with_band(90.0, 110.0).is_empty());
             assert!(long_entry_orders_with_band(90.0, 50.0).is_empty());
         }
+
+        #[test]
+        fn entry_price_floor_blocks_entries_at_or_below_reference_price() {
+            let baseline = long_entry_orders_with_band(0.0, 0.0);
+            assert!(!baseline.is_empty());
+
+            // Reference price is the 100.0 bid/ask mid; a floor at or above it blocks.
+            assert!(long_entry_orders_with_band(100.0, 0.0).is_empty());
+            assert!(long_entry_orders_with_band(100.1, 0.0).is_empty());
+
+            // A floor below the reference leaves generated orders untouched.
+            assert_eq!(long_entry_orders_with_band(99.5, 0.0).len(), baseline.len());
+        }
     }
 }
 

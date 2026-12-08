@@ -296,6 +296,12 @@ def test_entry_price_min_max_defaults_and_validation():
 
     for value in (-1.0, float("nan"), float("inf"), "invalid"):
         invalid = get_template_config()
+        invalid["bot"]["long"]["risk"]["entry_price_min"] = value
+        with pytest.raises((TypeError, ValueError), match="entry_price_min"):
+            validate_config(invalid, verbose=False)
+
+    for value in (-1.0, float("nan"), float("inf"), "invalid"):
+        invalid = get_template_config()
         invalid["bot"]["long"]["risk"]["entry_price_max"] = value
         with pytest.raises((TypeError, ValueError), match="entry_price_max"):
             validate_config(invalid, verbose=False)

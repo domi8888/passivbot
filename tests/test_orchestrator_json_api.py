@@ -1134,6 +1134,42 @@ def test_entry_price_max_caps_long_entry_order_limit_price():
     assert long_entries(50.0) == []
 
 
+def test_entry_price_min_blocks_long_entries_at_or_below_reference_price():
+    import passivbot_rust as pbr
+
+    def long_entries(entry_price_min: float):
+        inp = make_input(
+            balance=1_000.0,
+            global_bp=bot_params_pair(),
+            symbols=[
+                make_symbol(
+                    0,
+                    bid=100.0,
+                    ask=101.0,
+                    long_bp={"entry_price_min": entry_price_min},
+                )
+            ],
+        )
+        out = compute(pbr, inp)
+        return [
+            order
+            for order in out["orders"]
+            if order["pside"] == "long" and order["order_type"].startswith("entry_")
+        ]
+
+    baseline = long_entries(0.0)
+    assert baseline
+
+    # Reference price is the bid/ask mid 100.5; a floor at or above it blocks.
+    assert long_entries(100.5) == []
+    assert long_entries(200.0) == []
+
+    # A floor below the reference leaves the generated orders untouched.
+    assert [order["price"] for order in long_entries(100.4)] == [
+        order["price"] for order in baseline
+    ]
+
+
 def test_ema_gate_mode_reentry_leaves_flat_initial_at_best_bid_without_ema():
     import passivbot_rust as pbr
 
