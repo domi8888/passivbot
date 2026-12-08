@@ -86,7 +86,7 @@
         "exchange": "binance",
         "quote": "USDC",
         "account_type": "portfolio_margin",
-        "keychain": "passivbot-binance-01"
+        "keychain": "binance_utabot_01"
     },
     "_comment_tradfi": "TradFi data provider for stock perp backtesting. Providers: alpaca (recommended, 5yr+ free), polygon (2yr free), yfinance (7 days, no key), finnhub, alphavantage",
     "tradfi": {
