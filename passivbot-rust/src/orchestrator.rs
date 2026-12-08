@@ -2582,34 +2582,22 @@ mod core {
         })
     }
 
-    fn entry_price_gate_allows(bot: &BotParams, book: &OrderBook) -> bool {
-        let floor = bot.entry_price_min;
-        if !floor.is_finite() || floor <= 0.0 {
-            return true;
-        }
-        let reference = if book.bid.is_finite()
-            && book.ask.is_finite()
-            && book.bid > 0.0
-            && book.ask > 0.0
-        {
-            (book.bid + book.ask) * 0.5
-        } else if book.bid.is_finite() && book.bid > 0.0 {
-            book.bid
-        } else {
-            book.ask
-        };
-        reference.is_finite() && reference > floor
-    }
-
-    /// Ceiling gate on the generated entry order's own limit price. When
-    /// `entry_price_max` is > 0, entry orders priced above it are dropped.
-    /// 0 disables the gate.
+    /// Band gate on the generated entry order's own limit price. Long entries
+    /// priced below `entry_price_min` or above `entry_price_max` are dropped;
+    /// 0 disables the respective bound. Both bounds are inclusive.
     fn entry_order_price_allows(bot: &BotParams, price: f64) -> bool {
-        let ceiling = bot.entry_price_max;
-        if !ceiling.is_finite() || ceiling <= 0.0 {
-            return true;
+        if !price.is_finite() {
+            return false;
         }
-        price.is_finite() && price <= ceiling
+        let floor = bot.entry_price_min;
+        if floor.is_finite() && floor > 0.0 && price < floor {
+            return false;
+        }
+        let ceiling = bot.entry_price_max;
+        if ceiling.is_finite() && ceiling > 0.0 && price > ceiling {
+            return false;
+        }
+        true
     }
 
     fn should_generate_entries(mode: TradingMode, has_pos: bool, allow_initial: bool) -> bool {
@@ -3814,16 +3802,14 @@ mod core {
                     // No position on either side - decide based on eligibility and EMA band distance
                     let long_enabled = enabled_long
                         && symbol_side_eligible(s, PositionSide::Long)
-                        && should_generate_entries(effective_mode(s.long.mode, false), false, true)
-                        && entry_price_gate_allows(&s.long.bot_params, &s.order_book);
+                        && should_generate_entries(effective_mode(s.long.mode, false), false, true);
                     let short_enabled = enabled_short
                         && symbol_side_eligible(s, PositionSide::Short)
                         && should_generate_entries(
                             effective_mode(s.short.mode, false),
                             false,
                             true,
-                        )
-                        && entry_price_gate_allows(&s.short.bot_params, &s.order_book);
+                        );
 
                     if long_enabled && !short_enabled {
                         workspace.one_way_block_initial_short[idx] = true;
@@ -3988,8 +3974,7 @@ mod core {
                         closes.push(p);
                     }
                 } else {
-                    let wants_entries = should_generate_entries(mode, has_pos, allow_initial)
-                        && entry_price_gate_allows(&s.long.bot_params, &s.order_book);
+                    let wants_entries = should_generate_entries(mode, has_pos, allow_initial);
                     let wants_closes = should_generate_closes(mode, has_pos);
                     if wants_entries || wants_closes {
                         let (generated_entries, generated_closes, close_inputs_unavailable) =
@@ -4088,8 +4073,7 @@ mod core {
                         closes.push(p);
                     }
                 } else {
-                    let wants_entries = should_generate_entries(mode, has_pos, allow_initial)
-                        && entry_price_gate_allows(&s.short.bot_params, &s.order_book);
+                    let wants_entries = should_generate_entries(mode, has_pos, allow_initial);
                     let wants_closes = should_generate_closes(mode, has_pos);
                     if wants_entries || wants_closes {
                         let (generated_entries, generated_closes, close_inputs_unavailable) =
@@ -9236,23 +9220,38 @@ mod core {
             );
             assert!(long_entry_orders_with_band(0.0, 50.0).is_empty());
 
-            // The reference-price floor still works alongside the order-price ceiling.
-            assert!(long_entry_orders_with_band(100.0, 0.0).is_empty());
-            assert!(!long_entry_orders_with_band(90.0, 110.0).is_empty());
+            // Floor and ceiling combine into an order-price band.
+            let banded = long_entry_orders_with_band(initial_price, initial_price);
+            assert_eq!(banded.len(), 1);
+            assert_eq!(banded[0].1, OrderType::EntryInitialNormalLong);
             assert!(long_entry_orders_with_band(90.0, 50.0).is_empty());
         }
 
         #[test]
-        fn entry_price_floor_blocks_entries_at_or_below_reference_price() {
+        fn entry_price_floor_drops_orders_below_limit_price() {
             let baseline = long_entry_orders_with_band(0.0, 0.0);
-            assert!(!baseline.is_empty());
+            assert!(baseline.len() > 1);
+            let initial_price = baseline[0].0;
+            assert_eq!(baseline[0].1, OrderType::EntryInitialNormalLong);
 
-            // Reference price is the 100.0 bid/ask mid; a floor at or above it blocks.
-            assert!(long_entry_orders_with_band(100.0, 0.0).is_empty());
-            assert!(long_entry_orders_with_band(100.1, 0.0).is_empty());
+            // Floor at the initial price keeps it (inclusive) and drops lower grid orders.
+            let floored = long_entry_orders_with_band(initial_price, 0.0);
+            assert!(!floored.is_empty());
+            assert!(floored.len() < baseline.len());
+            assert!(floored.iter().all(|(price, _)| *price >= initial_price));
 
-            // A floor below the reference leaves generated orders untouched.
-            assert_eq!(long_entry_orders_with_band(99.5, 0.0).len(), baseline.len());
+            // A floor above every entry price drops all entries.
+            assert!(long_entry_orders_with_band(initial_price + 0.1, 0.0).is_empty());
+
+            // A floor below the cheapest entry leaves the set untouched.
+            let cheapest = baseline
+                .iter()
+                .map(|(price, _)| *price)
+                .fold(f64::INFINITY, f64::min);
+            assert_eq!(
+                long_entry_orders_with_band(cheapest, 0.0).len(),
+                baseline.len()
+            );
         }
     }
 }

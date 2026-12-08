@@ -488,9 +488,8 @@ pub struct BotParams {
     pub entry_initial_ema_dist: f64,
     #[serde(default)]
     pub entry_initial_qty_pct: f64,
-    /// When > 0, block new entries on this side while the reference price
-    /// (bid/ask mid, candle close in backtests) is at or below this level.
-    /// Closes are unaffected. 0 disables the gate.
+    /// When > 0, drop new entries on this side whose own limit price is below
+    /// this level. Closes are unaffected. 0 disables the floor.
     #[serde(default)]
     pub entry_price_min: f64,
     /// When > 0, drop new entries on this side whose own limit price is above

@@ -1134,7 +1134,7 @@ def test_entry_price_max_caps_long_entry_order_limit_price():
     assert long_entries(50.0) == []
 
 
-def test_entry_price_min_blocks_long_entries_at_or_below_reference_price():
+def test_entry_price_min_drops_long_entry_orders_below_limit_price():
     import passivbot_rust as pbr
 
     def long_entries(entry_price_min: float):
@@ -1159,13 +1159,25 @@ def test_entry_price_min_blocks_long_entries_at_or_below_reference_price():
 
     baseline = long_entries(0.0)
     assert baseline
+    initial_price = next(
+        order["price"]
+        for order in baseline
+        if order["order_type"] == "entry_initial_normal_long"
+    )
+    assert initial_price == pytest.approx(100.0)
 
-    # Reference price is the bid/ask mid 100.5; a floor at or above it blocks.
-    assert long_entries(100.5) == []
-    assert long_entries(200.0) == []
+    # Floor at the initial price keeps it (inclusive) and drops lower grid orders.
+    floored = long_entries(initial_price)
+    assert floored
+    assert len(floored) < len(baseline)
+    assert all(order["price"] >= initial_price for order in floored)
 
-    # A floor below the reference leaves the generated orders untouched.
-    assert [order["price"] for order in long_entries(100.4)] == [
+    # A floor above every entry price removes all long entries.
+    assert long_entries(initial_price + 0.1) == []
+
+    # A floor below the cheapest entry changes nothing.
+    cheapest = min(order["price"] for order in baseline)
+    assert [order["price"] for order in long_entries(cheapest)] == [
         order["price"] for order in baseline
     ]
 
