@@ -3,6 +3,22 @@
 For Lighter, follow the [exchange setup guide](exchanges/lighter.md) to install the compatible
 signer and configure an existing L2 API key before starting the bot.
 
+## Credentials
+
+`passivbot live` reads the account named by `live.user` from `api-keys.json`. Entries are
+plaintext by default. Adding `"keychain": "<vault-account>"` switches that entry to the fund
+dashboard's macOS keychain vault (`fundd/keychain.py`): the file keeps only metadata
+(`exchange`, `quote`, `account_type`, `options`, ...) and `key`/`secret`/`passphrase` are
+requested at startup and decrypted in-process. Set `PASSIVBOT_FUNDD_ROOT` when the 资金
+checkout is not `~/Documents/project/资金`.
+
+Keychain-backed entries never fall back to plaintext:
+
+- the fund dashboard must be running and unlocked before the bot starts;
+- the first claim from a new program prompts for Touch ID and is remembered in
+  `vault-grants.json` until the dashboard restarts;
+- if the vault is unavailable the live process exits during startup instead of trading.
+
 ## Logging
 
 `passivbot live` now writes its console log stream to a timestamped file under `logs/` by default.

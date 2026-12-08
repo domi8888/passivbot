@@ -6,6 +6,13 @@ since the latest release tag; these features may already be available when insta
 
 ## Unreleased
 
+- Add optional macOS keychain credential source for live runs. An `api-keys.json` entry with
+  `"keychain": "<vault-account>"` keeps only metadata in the file and reads
+  `key`/`secret`/`passphrase` from the fund dashboard's sealed vault via `fundd/keychain.py`
+  (set `PASSIVBOT_FUNDD_ROOT` to the 资金 checkout if it is not at the default path). There is
+  no plaintext fallback: the dashboard must be running and unlocked, otherwise startup fails.
+- `src/tools/fetch_balance.py` now resolves `keychain` entries through the same
+  `credential_source` helper instead of reading raw credentials from `api-keys.json`.
 - Add `bot.<side>.risk.entry_price_max`: when set above 0, new entry orders on that side whose
   own limit price is above the level are dropped, so the bot never opens at a worse price than
   the configured line. 0 disables the ceiling.

@@ -33,6 +33,7 @@ from utils import (
 )
 import sys
 import passivbot_rust as pbr
+from credential_source import apply_entry_secrets
 from typing import Union, Optional, Set, Any, List, Sequence
 from pathlib import Path
 import ccxt.async_support as ccxta
@@ -161,6 +162,11 @@ def ensure_parent_directory(
 def load_user_info(user: str, api_keys_path="api-keys.json") -> dict:
     """Load user credentials from api-keys.json.
 
+    Entries carrying ``keychain`` (see src/credential_source.py) take their
+    secrets from the fund dashboard's macOS keychain vault instead of the file;
+    the file then only supplies metadata. Keychain failures raise instead of
+    falling back to plaintext.
+
     Returns all fields from the user's entry, plus empty string defaults
     for legacy fields to maintain backwards compatibility with existing bots.
     """
@@ -188,6 +194,8 @@ def load_user_info(user: str, api_keys_path="api-keys.json") -> dict:
     # Overlay all fields from the user's entry (passthrough for CCXTBot)
     result.update(api_keys[user])
 
+    apply_entry_secrets(user, result, str(api_keys_path))
+
     raw_exchange = str(result.get("exchange", "")).strip()
     canonical_exchange = to_standard_exchange_name(raw_exchange)
     if raw_exchange.lower() == "gate" and canonical_exchange == "gateio":
@@ -209,23 +217,13 @@ def load_user_info(user: str, api_keys_path="api-keys.json") -> dict:
 def load_exchange_key_secret_passphrase(
     user: str, api_keys_path="api-keys.json"
 ) -> (str, str, str, str):
-    if api_keys_path is None:
-        api_keys_path = "api-keys.json"
-    try:
-        keyfile = json.load(open(api_keys_path))
-        if user in keyfile:
-            return (
-                keyfile[user]["exchange"],
-                keyfile[user]["key"],
-                keyfile[user]["secret"],
-                keyfile[user]["passphrase"] if "passphrase" in keyfile[user] else "",
-            )
-        else:
-            print("Looks like the keys aren't configured yet, or you entered the wrong username!")
-        raise Exception("API KeyFile Missing!")
-    except FileNotFoundError:
-        print("File Not Found!")
-        raise Exception("API KeyFile Missing!")
+    info = load_user_info(user, api_keys_path=api_keys_path)
+    return (
+        info["exchange"],
+        info["key"],
+        info["secret"],
+        info.get("passphrase", ""),
+    )
 
 
 def _broker_codes_path() -> Path:

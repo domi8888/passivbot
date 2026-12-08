@@ -518,7 +518,9 @@ See [docs/forager.md](forager.md) for a full description of motivation, ranking 
 - **max_concurrent_api_requests**: Optional global live REST concurrency cap. Leave `null` to use exchange/default behavior; set an integer to throttle authenticated and public request fan-out more aggressively.
 - **warmup_minutes**: Not a config key. This is a derived per-coin warm-up window computed internally from `warmup_ratio`, indicator spans, and `max_warmup_minutes`.
 - **time_in_force**: Default is Good-Till-Cancelled.
-- **user**: Fetch API key/secret from `api-keys.json`.
+- **user**: Account name in `api-keys.json`. Entries may set `keychain` to read
+  `key`/`secret`/`passphrase` from the fund dashboard's macOS keychain vault instead of the
+  file; see [live credentials](live.md#credentials).
 
 ## Optimization Settings
 

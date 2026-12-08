@@ -17,6 +17,9 @@ and credentials (apiKey/key and secret). Example:
     "secret": "..."
   }
 }
+
+Entries declaring "keychain" read their secrets from the fund dashboard's macOS keychain
+vault instead of the file; the dashboard must be running and unlocked.
 """
 
 from __future__ import annotations
@@ -33,6 +36,8 @@ import ccxt
 # Direct script execution adds src/tools, rather than src, to the import path.
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from credential_source import apply_entry_secrets
 
 
 def load_api_keys(path: Path) -> Dict[str, Any]:
@@ -145,6 +150,7 @@ def main() -> None:
         keys_path = Path(args.api_keys)
         api_keys = load_api_keys(keys_path)
         user_info = get_user_info(api_keys, args.user)
+        apply_entry_secrets(args.user, user_info, str(keys_path))
         exchange = build_exchange(user_info)
         logging.info("Using exchange: %s", getattr(exchange, "id", type(exchange).__name__))
         logging.info("Fetching balance...")

@@ -81,6 +81,13 @@
         "secret": "your_api_secret",
         "password": "optional_passphrase"
     },
+    "_comment_keychain": "Optional: 'keychain' makes the entry read key/secret/passphrase from the fund dashboard's macOS keychain vault (fundd/keychain.py) instead of this file. Keep only metadata here; plaintext credentials are ignored. The dashboard must be running and unlocked, and PASSIVBOT_FUNDD_ROOT may point at the 资金 checkout.",
+    "binance_keychain_01": {
+        "exchange": "binance",
+        "quote": "USDC",
+        "account_type": "portfolio_margin",
+        "keychain": "passivbot-binance-01"
+    },
     "_comment_tradfi": "TradFi data provider for stock perp backtesting. Providers: alpaca (recommended, 5yr+ free), polygon (2yr free), yfinance (7 days, no key), finnhub, alphavantage",
     "tradfi": {
         "provider": "alpaca",
