@@ -1,107 +1,70 @@
 # AGENTS.md
 
-Instructions for AI coding assistants working on Passivbot.
+面向在 Passivbot 上工作的 AI 编码助手的说明。
 
-## Authority And Operational Safety
+## 权限与操作安全
 
-Only perform actions within the user's requested scope. Explicit approval in the current task is
-required before any of the following:
+只在用户要求的范围内执行操作。以下任一操作在当前任务中都需要明确批准：
 
-1. starting a live bot or authenticated paper/testnet bot
-2. making an authenticated exchange request, including read-only account probes
-3. creating, cancelling, or modifying exchange orders
-4. using account credentials or private API keys
-5. using SSH, deploying, restarting, stopping, or signalling a remote or live process
+1. 启动实盘机器人，或已认证的模拟/测试网机器人
+2. 发起需要认证的交易所请求，包括只读的账户探测
+3. 创建、取消或修改交易所订单
+4. 使用账户凭据或私有 API 密钥
+5. 通过 SSH 部署、重启、停止或向远程/实盘进程发送信号
 
-The local `fake` exchange harness is deterministic and offline. Public unauthenticated market-data
-probes use real networks but no account credentials; state that clearly before running them.
-Testnet, sandbox, demo, and paper-trading modes are not assumed safe or unauthenticated.
+本地 `fake` 交易所测试装置是确定性的、离线的。公开的、无需认证的行情探测会使用真实网络，但不使用账户凭据；运行前要明确说明这一点。测试网、沙盒、演示和模拟交易模式不应被视为安全或无需认证。
 
-## Public Repository Data Boundary
+## 公开仓库数据边界
 
-Public surfaces (commits, PRs, issues, comments, docs, and any pushed artifact) must be useful to a
-reader who has only this public repository and other public references. Private or local material
-may inform the agent; it must not appear on a public surface unless the user explicitly authorizes
-that exact material for public release.
+公开界面（提交、PR、issue、评论、文档以及任何推送的产物）必须对只拥有该公开仓库和其他公开引用的读者有用。私有或本地材料可以供 agent 参考；除非用户明确授权该确切材料可公开发布，否则不得出现在公开界面上。
 
-If only you can see it, the public repo should not hear about it. Do not publish investigation
-provenance, local clone or path names, private hosts, accounts, operator-only audits, private logs,
-telemetry, dumps, credentials, or other unreproducible context. Restate conclusions in public-only
-terms, or omit them. Task input is not publication license.
+如果只有你能看到它，公开仓库就不应该听到它。不要发布调查来源、本地克隆或路径名、私有主机、账户、仅运维可见的审计、私有日志、遥测、转储、凭据或其他不可复现的上下文。用仅限公开的信息重述结论，或者省略它们。任务输入不是发布许可。
 
-Configuration is private by default. Without case-specific approval, publish only the repository's
-intentional templates under `configs/examples/`. Keep private inputs outside the tracked tree.
+配置默认属于私有内容。未经针对具体案例的批准，只发布仓库 `configs/examples/` 下有意提供的模板。把私有输入保留在受版本控制的目录树之外。
 
-## Instruction Precedence
+## 指令优先级
 
-When instructions conflict, use this order:
+当指令冲突时，按以下顺序处理：
 
-1. active platform and system instructions
-2. this `AGENTS.md`
-3. the user's current request and explicitly granted authority
-4. canonical contracts in `docs/ai/`
-5. subsystem contracts in `docs/ai/features/`
-6. user-facing documentation and current code/tests as implementation evidence
-7. plans, handoffs, case studies, and historical notes
+1. 当前平台和系统指令
+2. 本 `AGENTS.md`
+3. 用户当前请求及明确授予的权限
+4. `docs/ai/` 中的规范契约
+5. `docs/ai/features/` 中的子系统契约
+6. 面向用户的文档以及当前代码/测试作为实现证据
+7. 计划、交接、案例研究和历史笔记
 
-If a normative contract disagrees with runtime behavior, do not silently choose one. Establish
-whether the task is to restore the contract or document the implementation, and surface material
-ambiguity to the user.
+如果规范契约与运行时行为不一致，不要静默选择其一。要确认任务是恢复契约还是记录实现，并将实质性的歧义告知用户。
 
-## Always Read
+## 必读
 
 1. `AGENTS.md`
 2. `docs/ai/principles.md`
 3. `docs/ai/README.md`
 
-Use the router to load only task-relevant contracts and runbooks. Read
-`docs/ai/error_contract.md` for trading-critical, exchange, live-data, indicator, risk, fill/PnL,
-or order-construction work; it is not mandatory for unrelated documentation or tooling tasks.
+使用路由器只加载与任务相关的契约和操作手册。对于交易关键、交易所、实时数据、指标、风险、成交/PnL 或订单构造相关的工作，阅读 `docs/ai/error_contract.md`；对于无关的文档或工具任务，它不是必读的。
 
-## Core Rules
+## 核心规则
 
-1. Rust owns order, strategy, risk, unstuck, and backtesting behavior. Python owns orchestration,
-   exchange I/O, configuration, and data plumbing.
-2. Trading behavior must be reproducible after restart from exchange state and config.
-   A reviewed RAM-only economy gate may reset toward Rust intent without preserving orders or
-   weakening safety.
-3. Never fabricate a required trading input. Follow the explicit failure and degradation contract.
-4. Keep `position_side`/`pside` (long/short) separate from `side`/`order_side` (buy/sell).
-   Quantities and position sizes are signed internally.
-5. Preserve EMA spans as floats, including derived spans.
-6. Keep changes narrow. Preserve unrelated user files and pre-existing worktree changes.
+1. Rust 负责订单、策略、风险、unstuck 和回测行为。Python 负责编排、交易所 I/O、配置和数据管道。
+2. 交易行为必须在重启后能根据交易所状态和配置复现。经评审的仅内存经济性闸门可以重置为 Rust 的意图，但不得保留订单或削弱安全性。
+3. 绝不伪造必需的交易输入。遵循明确的失败与降级契约。
+4. 保持 `position_side`/`pside`（多/空）与 `side`/`order_side`（买/卖）分离。数量与仓位大小在内部是有符号的。
+5. EMA 跨度（包括派生跨度）必须保持为浮点数。
+6. 保持改动范围收敛。保留无关的用户文件和已有的工作区改动。
 
-## Working And Validation
+## 工作与验证
 
-Before broad edits, inspect the branch, recent commits, worktree status, and relevant callers/tests.
-For reviews against a moving branch, refresh the target ref and record the reviewed SHAs.
+进行大范围修改前，先检查分支、近期提交、工作区状态以及相关调用方/测试。针对会变动的分支做审查时，刷新目标 ref 并记录被审查的 SHA。
 
-Routine, evidence-backed replies in existing PR review threads are authorized by default for
-assigned implementation or PR-review work. Do not ask for separate approval unless the user
-explicitly restricts public writes, such as read-only, draft-only or no-post instructions. This
-covers findings, fixes, validation and disagreements within the assigned PR. The Public Repository
-Data Boundary still applies; this authority does not permit private-data disclosure, unrelated
-messages or merging.
+在已分配的实现或 PR 审查工作中，对现有 PR 审查线程中的例行、有证据支持的回复默认已获授权。除非用户明确限制公开写入（例如只读、仅草稿或不得发帖的指令），否则不要单独申请批准。这涵盖已分配 PR 范围内的发现、修复、验证和分歧。公开仓库数据边界仍然适用；此权限不允许披露私有数据、发送无关消息或合并。
 
-When disagreeing with pull-request review feedback, do not silently discard the finding. Post an
-evidence-backed rationale in the original thread, leave the thread unresolved, and explicitly
-request reviewer reconsideration. Follow `docs/ai/runbooks/pr_review.md` for adjudication and
-resolution criteria.
+当不同意拉取请求的审查反馈时，不要静默丢弃该发现。在原线程中发布有证据支持的论证，保持线程未解决，并明确请求审查者重新考虑。遵循 `docs/ai/runbooks/pr_review.md` 中的裁决与解决标准。
 
-Publish completed, validated work as a regular ready-for-review pull request by default. Before
-publication, make the branch clean, make the PR body accurate, and run the required author checks.
-Do not use a draft PR as a holding area for work the agent knows is incomplete; continue locally or
-report the blocker instead. Use a draft only when the user explicitly requests early collaboration
-on incomplete work. A regular PR still requires current-head review and CI before merge.
+默认以常规的、可供审查的拉取请求发布已完成并验证的工作。发布前，确保分支干净、PR 描述准确，并运行所需的作者检查。不要用草稿 PR 存放你明知未完成的工作；继续在本地进行或报告阻塞。只有当用户明确要求对未完成工作进行早期协作时才使用草稿。常规 PR 在合并前仍需要当前 HEAD 的审查和 CI。
 
-Run validation proportional to the changed contract. Bug fixes require regression coverage. Rust
-changes require Rust tests, a rebuilt and verified Python extension where applicable, and parity or
-integration checks for affected Python callers. See `docs/ai/validation.md` and
-`docs/ai/runbooks/commands.md`.
+按所变更契约的重要程度执行验证。缺陷修复必须附带回归覆盖。Rust 改动需要 Rust 测试，并在适用时重新构建并验证 Python 扩展，以及对受影响的 Python 调用方做一致性或集成检查。参见 `docs/ai/validation.md` 和 `docs/ai/runbooks/commands.md`。
 
-When auditing error handling, inspect the touched diff and its direct consumers first. Classify
-each catch/default against `docs/ai/error_contract.md`; do not rewrite unrelated repository-wide
-matches merely because a broad search finds them.
+审计错误处理时，先检查所涉 diff 及其直接使用方。对照 `docs/ai/error_contract.md` 对每个 catch/默认值分类；不要仅仅因为广泛搜索命中，就重写无关的全仓库同类代码。
 
-Add user-facing behavior changes to `CHANGELOG.md` under `Unreleased`. Describe the net change from
-the target branch, not intermediate iterations within a development branch.
+将面向用户的行为变更添加到 `CHANGELOG.md` 的 `Unreleased` 下。描述相对于目标分支的净变更，而不是开发分支内的中间迭代。
