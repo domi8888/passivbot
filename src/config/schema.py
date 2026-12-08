@@ -56,6 +56,7 @@ def _get_shared_bot_defaults():
                 "total_wallet_exposure_limit": 1.5,
                 "we_excess_allowance_pct": 0.37,
                 "entry_price_min": 0.0,
+                "entry_price_max": 0.0,
             },
             "unstuck": {
                 "close_pct": 0.041,
@@ -107,6 +108,7 @@ def _get_shared_bot_defaults():
                 "total_wallet_exposure_limit": 0.0,
                 "we_excess_allowance_pct": 0.0,
                 "entry_price_min": 0.0,
+                "entry_price_max": 0.0,
             },
             "unstuck": {
                 "close_pct": 0.01,

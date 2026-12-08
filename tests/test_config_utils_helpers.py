@@ -287,6 +287,31 @@ def test_order_replacement_churn_gate_defaults_and_validation():
         validate_config(valid, verbose=False)
 
 
+def test_entry_price_min_max_defaults_and_validation():
+    config = get_template_config()
+    for pside in ("long", "short"):
+        assert config["bot"][pside]["risk"]["entry_price_min"] == pytest.approx(0.0)
+        assert config["bot"][pside]["risk"]["entry_price_max"] == pytest.approx(0.0)
+    validate_config(config, verbose=False)
+
+    for value in (-1.0, float("nan"), float("inf"), "invalid"):
+        invalid = get_template_config()
+        invalid["bot"]["long"]["risk"]["entry_price_max"] = value
+        with pytest.raises((TypeError, ValueError), match="entry_price_max"):
+            validate_config(invalid, verbose=False)
+
+    inverted = get_template_config()
+    inverted["bot"]["short"]["risk"]["entry_price_min"] = 46_100.0
+    inverted["bot"]["short"]["risk"]["entry_price_max"] = 46_000.0
+    with pytest.raises(ValueError, match="entry_price_max must be greater than"):
+        validate_config(inverted, verbose=False)
+
+    band = get_template_config()
+    band["bot"]["long"]["risk"]["entry_price_min"] = 45_000.0
+    band["bot"]["long"]["risk"]["entry_price_max"] = 46_100.0
+    validate_config(band, verbose=False)
+
+
 def test_retired_initial_entry_gate_migrates_distance_and_hydrates_defaults():
     source = get_template_config()
     for key in (

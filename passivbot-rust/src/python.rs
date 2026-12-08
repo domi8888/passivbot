@@ -2231,6 +2231,7 @@ fn bot_params_from_dict(dict: &PyDict, hsl: bool) -> PyResult<BotParams> {
         entry_initial_ema_dist: extract_optional_f64(dict, "entry_initial_ema_dist")?,
         entry_initial_qty_pct: extract_optional_f64(dict, "entry_initial_qty_pct")?,
         entry_price_min: extract_optional_f64(dict, "entry_price_min")?,
+        entry_price_max: extract_optional_f64(dict, "entry_price_max")?,
         entry_trailing_double_down_factor: extract_optional_f64(
             dict,
             "entry_trailing_double_down_factor",

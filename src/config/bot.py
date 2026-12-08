@@ -176,6 +176,25 @@ def validate_bot_config(result: dict) -> None:
                 f"bot.{pside}.risk.entry_price_min must be finite and >= 0; "
                 "0 disables the entry price floor"
             )
+        entry_price_max = get_grouped_bot_value(bot_side, "entry_price_max", default=0.0)
+        try:
+            entry_price_max = float(entry_price_max or 0.0)
+        except (TypeError, ValueError) as exc:
+            raise TypeError(f"bot.{pside}.risk.entry_price_max must be numeric") from exc
+        if not math.isfinite(entry_price_max) or entry_price_max < 0.0:
+            raise ValueError(
+                f"bot.{pside}.risk.entry_price_max must be finite and >= 0; "
+                "0 disables the entry price ceiling"
+            )
+        if (
+            entry_price_min > 0.0
+            and entry_price_max > 0.0
+            and entry_price_max <= entry_price_min
+        ):
+            raise ValueError(
+                f"bot.{pside}.risk.entry_price_max must be greater than "
+                f"bot.{pside}.risk.entry_price_min when both are enabled"
+            )
         if twel > 0.0 and n_positions <= 0:
             raise ValueError(
                 f"bot.{pside}.risk.n_positions must be > 0 when "

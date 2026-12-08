@@ -6,6 +6,9 @@ since the latest release tag; these features may already be available when insta
 
 ## Unreleased
 
+- Add `bot.<side>.risk.entry_price_max`: when set above 0, new entry orders on that side whose
+  own limit price is above the level are dropped, so the bot never opens at a worse price than
+  the configured line. 0 disables the ceiling.
 - Fix Hyperliquid position replay after flips and partial closes. Incorrect entry prices
   could keep close orders waiting for position confirmation.
 ## v8.2.0 - 2026-11-29

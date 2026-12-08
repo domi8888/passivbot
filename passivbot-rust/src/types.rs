@@ -493,6 +493,10 @@ pub struct BotParams {
     /// Closes are unaffected. 0 disables the gate.
     #[serde(default)]
     pub entry_price_min: f64,
+    /// When > 0, drop new entries on this side whose own limit price is above
+    /// this level. Closes are unaffected. 0 disables the gate.
+    #[serde(default)]
+    pub entry_price_max: f64,
     #[serde(default)]
     pub entry_trailing_double_down_factor: f64,
     #[serde(default)]
@@ -579,6 +583,7 @@ impl Default for BotParams {
             entry_initial_ema_dist: 0.0,
             entry_initial_qty_pct: 0.0,
             entry_price_min: 0.0,
+            entry_price_max: 0.0,
             entry_trailing_double_down_factor: 0.0,
             entry_trailing_retracement_pct: 0.0,
             entry_trailing_threshold_pct: 0.0,

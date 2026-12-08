@@ -2601,6 +2601,17 @@ mod core {
         reference.is_finite() && reference > floor
     }
 
+    /// Ceiling gate on the generated entry order's own limit price. When
+    /// `entry_price_max` is > 0, entry orders priced above it are dropped.
+    /// 0 disables the gate.
+    fn entry_order_price_allows(bot: &BotParams, price: f64) -> bool {
+        let ceiling = bot.entry_price_max;
+        if !ceiling.is_finite() || ceiling <= 0.0 {
+            return true;
+        }
+        price.is_finite() && price <= ceiling
+    }
+
     fn should_generate_entries(mode: TradingMode, has_pos: bool, allow_initial: bool) -> bool {
         match mode {
             TradingMode::Manual => false,
@@ -3993,6 +4004,9 @@ mod core {
                                 &mut diagnostics,
                             )?;
                         (entries, closes) = (generated_entries, generated_closes);
+                        entries.retain(|o| {
+                            entry_order_price_allows(&s.long.bot_params, o.price)
+                        });
                         if close_inputs_unavailable {
                             if let Some(order) = calc_independent_wel_ideal_order(
                                 input,
@@ -4090,6 +4104,9 @@ mod core {
                                 &mut diagnostics,
                             )?;
                         (entries, closes) = (generated_entries, generated_closes);
+                        entries.retain(|o| {
+                            entry_order_price_allows(&s.short.bot_params, o.price)
+                        });
                         if close_inputs_unavailable {
                             if let Some(order) = calc_independent_wel_ideal_order(
                                 input,
@@ -9159,6 +9176,70 @@ mod core {
             let out = compute_ideal_orders_for_test(&input).unwrap();
             assert_eq!(out.orders.len(), 1);
             assert_eq!(out.orders[0].order_type, OrderType::ClosePanicLong);
+        }
+
+        fn long_entry_orders_with_band(
+            entry_price_min: f64,
+            entry_price_max: f64,
+        ) -> Vec<(f64, OrderType)> {
+            let mut sym = make_basic_symbol(0);
+            sym.long.bot_params.entry_initial_ema_dist = -0.01;
+            sym.long.bot_params.entry_initial_qty_pct = 0.1;
+            sym.long.bot_params.entry_grid_spacing_pct = 0.02;
+            sym.long.bot_params.entry_grid_double_down_factor = 1.0;
+            sym.long.bot_params.entry_price_min = entry_price_min;
+            sym.long.bot_params.entry_price_max = entry_price_max;
+            sym.short.bot_params.total_wallet_exposure_limit = 0.0;
+            sym.short.bot_params.n_positions = 0;
+
+            let mut global = make_basic_global();
+            global.global_bot_params.long.total_wallet_exposure_limit = 1.0;
+            global.global_bot_params.long.n_positions = 1;
+            global.global_bot_params.short.total_wallet_exposure_limit = 0.0;
+            global.global_bot_params.short.n_positions = 0;
+
+            let input = OrchestratorInput {
+                timestamp_ms: 0,
+                balance: 1000.0,
+                balance_raw: 1000.0,
+                global,
+                symbols: vec![sym],
+                peek_hints: None,
+                forager_hysteresis: None,
+            };
+            let out = compute_ideal_orders_for_test(&input).unwrap();
+            out.orders
+                .iter()
+                .filter(|o| o.pside == PositionSide::Long && !is_close_order_type(o.order_type))
+                .map(|o| (o.price, o.order_type))
+                .collect()
+        }
+
+        #[test]
+        fn entry_price_ceiling_drops_orders_above_limit_price() {
+            let unbanded = long_entry_orders_with_band(0.0, 0.0);
+            assert!(!unbanded.is_empty());
+            let initial_price = unbanded[0].0;
+            assert_eq!(unbanded[0].1, OrderType::EntryInitialNormalLong);
+
+            // Ceiling below the initial entry drops it while lower grid orders survive.
+            let capped = long_entry_orders_with_band(0.0, initial_price - 0.1);
+            assert!(capped.iter().all(|(price, _)| *price <= initial_price - 0.1));
+            assert!(capped
+                .iter()
+                .all(|(_, ot)| *ot != OrderType::EntryInitialNormalLong));
+
+            // Inclusive ceiling keeps the initial entry; a low ceiling drops everything.
+            assert_eq!(
+                long_entry_orders_with_band(0.0, initial_price).len(),
+                unbanded.len()
+            );
+            assert!(long_entry_orders_with_band(0.0, 50.0).is_empty());
+
+            // The reference-price floor still works alongside the order-price ceiling.
+            assert!(long_entry_orders_with_band(100.0, 0.0).is_empty());
+            assert!(!long_entry_orders_with_band(90.0, 110.0).is_empty());
+            assert!(long_entry_orders_with_band(90.0, 50.0).is_empty());
         }
     }
 }

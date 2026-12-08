@@ -1087,6 +1087,53 @@ def test_ema_gate_mode_disabled_initial_long_uses_best_bid_without_ema():
     assert initial["price"] == pytest.approx(100.0)
 
 
+def test_entry_price_max_caps_long_entry_order_limit_price():
+    import passivbot_rust as pbr
+
+    def long_entries(entry_price_max: float):
+        inp = make_input(
+            balance=1_000.0,
+            global_bp=bot_params_pair(),
+            symbols=[
+                make_symbol(
+                    0,
+                    bid=100.0,
+                    ask=101.0,
+                    long_bp={"entry_price_max": entry_price_max},
+                )
+            ],
+        )
+        out = compute(pbr, inp)
+        return [
+            order
+            for order in out["orders"]
+            if order["pside"] == "long" and order["order_type"].startswith("entry_")
+        ]
+
+    baseline = long_entries(0.0)
+    initial = next(
+        order
+        for order in baseline
+        if order["order_type"] == "entry_initial_normal_long"
+    )
+    assert initial["price"] == pytest.approx(100.0)
+    assert len(baseline) > 1
+
+    # Orders whose own limit price is above the ceiling are dropped; cheaper
+    # grid orders below the line stay.
+    capped = long_entries(99.5)
+    assert capped
+    assert all(order["price"] <= 99.5 for order in capped)
+    assert all(order["order_type"] != "entry_initial_normal_long" for order in capped)
+
+    # The ceiling is inclusive: an order priced exactly at the limit survives.
+    assert [order["price"] for order in long_entries(100.0)] == [
+        order["price"] for order in baseline
+    ]
+    # A ceiling below every entry price removes all long entries.
+    assert long_entries(50.0) == []
+
+
 def test_ema_gate_mode_reentry_leaves_flat_initial_at_best_bid_without_ema():
     import passivbot_rust as pbr
 

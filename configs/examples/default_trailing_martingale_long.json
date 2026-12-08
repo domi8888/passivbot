@@ -197,7 +197,9 @@
                 "total_exposure_enforcer_threshold": 1.0,
                 "total_exposure_entry_gate_enabled": true,
                 "total_wallet_exposure_limit": 1.5,
-                "we_excess_allowance_pct": 0.37
+                "we_excess_allowance_pct": 0.37,
+                "entry_price_min": 0.0,
+                "entry_price_max": 0.0
             },
             "strategy": {
                 "trailing_martingale": {
@@ -279,7 +281,9 @@
                 "total_exposure_enforcer_threshold": 0.8,
                 "total_exposure_entry_gate_enabled": true,
                 "total_wallet_exposure_limit": 0.0,
-                "we_excess_allowance_pct": 0.0
+                "we_excess_allowance_pct": 0.0,
+                "entry_price_min": 0.0,
+                "entry_price_max": 0.0
             },
             "strategy": {
                 "trailing_martingale": {
