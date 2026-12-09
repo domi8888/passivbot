@@ -463,6 +463,8 @@ def test_bot_params_to_rust_dict_includes_hsl_fields():
                 "entry_volatility_ema_span_1m": 60.0,
                 "entry_initial_ema_dist": -0.001,
                 "entry_initial_qty_pct": 0.1,
+                "entry_price_min": 0.0,
+                "entry_price_max": 0.0,
                 "entry_trailing_double_down_factor": 1.0,
                 "entry_trailing_retracement_pct": 0.001,
                 "entry_trailing_threshold_pct": 0.001,
@@ -545,6 +547,8 @@ def test_bot_params_to_rust_dict_ignores_removed_entry_grid_inflation_flag():
                         "entry_volatility_ema_span_1m": 60.0,
                         "entry_initial_ema_dist": -0.001,
                         "entry_initial_qty_pct": 0.1,
+                        "entry_price_min": 45_000.0,
+                        "entry_price_max": 46_100.0,
                         "entry_trailing_double_down_factor": 1.0,
                         "entry_trailing_retracement_pct": 0.001,
                         "entry_trailing_threshold_pct": 0.001,
@@ -623,6 +627,10 @@ def test_bot_params_to_rust_dict_ignores_removed_entry_grid_inflation_flag():
 
     assert "entry_grid_inflation_enabled" not in out
     assert out["unstuck_loss_allowance_pct"] == pytest.approx(0.025)
+    # entry_price_min/max live only in the grouped risk block; the flat lookup
+    # must still surface them so the rust BotParams payload keeps 1:1 coverage.
+    assert out["entry_price_min"] == pytest.approx(45_000.0)
+    assert out["entry_price_max"] == pytest.approx(46_100.0)
 
 
 def test_install_runtime_overrides_keep_scenario_time_after_client_shutdown():
