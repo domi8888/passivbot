@@ -6,6 +6,9 @@ since the latest release tag; these features may already be available when insta
 
 ## Unreleased
 
+- Monitor fill payloads now carry `fee_source`/`fee_quality` alongside `fee`, so downstream
+  consumers can tell a genuinely reported zero fee apart from a missing one (previously both
+  were written as a bare `0.0`).
 - Add optional macOS keychain credential source for live runs. An `api-keys.json` entry with
   `"keychain": "<vault-account>"` keeps only metadata in the file and reads
   `key`/`secret`/`passphrase` from the fund dashboard's sealed vault via `fundd/keychain.py`

@@ -370,6 +370,10 @@ def _monitor_fill_payload(self, event) -> dict:
         # FillEvent 的手续费字段是 fee_paid（quote 币种已付费，符号为负），
         # 没有 fee 属性；写 fee 会恒为 0。保留 fee key 兼容下游，值取 fee_paid 绝对值。
         "fee": abs(float(getattr(event, "fee_paid", 0.0) or 0.0)),
+        # 一并写来源/质量：fee=0 可能是交易所真报 0（如返佣后实付 0），也可能是
+        # 没拿到手续费（fee_source=none）。裸数字分不出两者，下游必须靠这两个字段。
+        "fee_source": str(getattr(event, "fee_source", "") or "") or None,
+        "fee_quality": str(getattr(event, "fee_quality", "") or "") or None,
         "pb_order_type": str(getattr(event, "pb_order_type", "") or "").lower(),
         "client_order_id": getattr(event, "client_order_id", None),
         "source_ids": list(getattr(event, "source_ids", []) or []),
