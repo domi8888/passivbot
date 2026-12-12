@@ -1,5 +1,13 @@
 {
   "config_version": "8.6.0",
+  "_notes": [
+    "This file is a fragment, not a runnable config: start from the default template and replace the live/bot keys shown here. See docs/universal_grid.md for the full prerequisite checklist.",
+    "The grid owns every order on its symbol, so hsl, unstuck, the TWEL enforcer, the outer entry cooldown and the min-cost filter must all stay off. Startup rejects the config otherwise.",
+    "qty_value must clear the venue minimum notional on its own: the min-cost filter is off, so nothing will catch a level that is too small.",
+    "take_profit_pct / stop_loss_pct / fee_rate are fractions: 0.05 means 5%, and 0 disables the trigger.",
+    "switching direction_mode needs a NEW universal_grid_state_path; reusing the old one is rejected at startup.",
+    "changing spacing_value / levels / qty / tp_grids under a live ledger halts it; restart with a new instance instead. Cooldowns are the only parameters that may be edited in place."
+  ],
   "live": {
     "strategy_kind": "universal_grid",
     "approved_coins": {"long": ["BTC"], "short": []},

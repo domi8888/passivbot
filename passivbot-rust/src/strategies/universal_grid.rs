@@ -189,6 +189,11 @@ pub struct GridLedger {
     #[serde(default)]
     pub seen_floor_ms: u64,
     pub retry_not_before: Vec<(u32, u64)>,
+    /// Canonical `key=value;…` record of the geometry/sizing parameters this
+    /// ledger was created with. A mismatch means the config was edited under a
+    /// live ledger, which the strategy refuses to absorb silently.
+    #[serde(default)]
+    pub params_fingerprint: String,
     #[serde(default)]
     pub short_last_entry_ms: u64,
     #[serde(default)]
@@ -236,6 +241,7 @@ impl Default for GridLedger {
             seen_trade_ms: Vec::new(),
             seen_floor_ms: 0,
             retry_not_before: Vec::new(),
+            params_fingerprint: String::new(),
             short_last_entry_ms: 0,
             short_last_tp_ms: 0,
             short_tp_placed_once: false,
@@ -438,6 +444,89 @@ pub fn reject_new_instance(
     }
 }
 
+/// Canonical record of the parameters that define the grid geometry and sizing.
+///
+/// Cooldowns are deliberately left out: they only throttle placement, so editing
+/// them under a running instance is safe. Everything else changes what the lots
+/// and levels mean, and mixing two definitions inside one ledger is exactly the
+/// silent drift this fingerprint exists to stop.
+fn params_fingerprint(params: &UniversalGridParams) -> String {
+    let pairs: [(&str, String); 26] = [
+        ("direction_mode", format!("{:?}", params.direction_mode)),
+        ("levels_down", fmt_num(params.levels_down)),
+        ("levels_up", fmt_num(params.levels_up)),
+        ("anchor_mode", format!("{:?}", params.anchor_mode)),
+        ("manual_anchor_price", fmt_num(params.manual_anchor_price)),
+        ("spacing_type", format!("{:?}", params.spacing_type)),
+        ("spacing_value", fmt_num(params.spacing_value)),
+        ("qty_rule", format!("{:?}", params.qty_rule)),
+        ("qty_value", fmt_num(params.qty_value)),
+        ("qty_multiplier", fmt_num(params.qty_multiplier)),
+        ("tp_grids", fmt_num(params.tp_grids)),
+        ("max_active_tp", fmt_num(params.max_active_tp)),
+        ("max_active_entries", fmt_num(params.max_active_entries)),
+        ("move_mode", format!("{:?}", params.move_mode)),
+        ("move_trigger_grids", fmt_num(params.move_trigger_grids)),
+        ("max_position_qty", fmt_num(params.max_position_qty)),
+        ("max_notional", fmt_num(params.max_notional)),
+        ("stop_type", format!("{:?}", params.stop_type)),
+        ("stop_loss_down_value", fmt_num(params.stop_loss_down_value)),
+        ("stop_loss_up_value", fmt_num(params.stop_loss_up_value)),
+        ("take_profit_pct", fmt_num(params.take_profit_pct)),
+        ("stop_loss_pct", fmt_num(params.stop_loss_pct)),
+        ("timeout_seconds", fmt_num(params.timeout_seconds)),
+        ("carried_mode", format!("{:?}", params.carried_mode)),
+        ("carried_tp_price", fmt_num(params.carried_tp_price)),
+        ("fee_rate", fmt_num(params.fee_rate)),
+    ];
+    pairs
+        .iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+/// Stable numeric text so `100.0` and `100` never look like a change.
+fn fmt_num(value: f64) -> String {
+    if !value.is_finite() {
+        return format!("{value}");
+    }
+    let text = format!("{value:.10}");
+    let trimmed = text.trim_end_matches('0').trim_end_matches('.');
+    if trimmed.is_empty() || trimmed == "-0" {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Field-level diff used for the halt reason, so the operator sees what moved
+/// instead of just "parameters changed".
+fn changed_params(old: &str, new: &str) -> Vec<String> {
+    let parse = |text: &str| -> std::collections::BTreeMap<String, String> {
+        text.split(';')
+            .filter_map(|item| item.split_once('='))
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect()
+    };
+    let old = parse(old);
+    let new = parse(new);
+    let mut changed = Vec::new();
+    for (key, value) in &new {
+        match old.get(key) {
+            Some(previous) if previous == value => {}
+            Some(previous) => changed.push(format!("{key} {previous} -> {value}")),
+            None => changed.push(format!("{key} <unset> -> {value}")),
+        }
+    }
+    for (key, value) in &old {
+        if !new.contains_key(key) {
+            changed.push(format!("{key} {value} -> <unset>"));
+        }
+    }
+    changed
+}
+
 pub fn step(
     params: &UniversalGridParams,
     exchange: &ExchangeParams,
@@ -471,6 +560,26 @@ pub fn step(
     }
     if ledger.equity_snapshot <= 0.0 {
         ledger.equity_snapshot = balance;
+    }
+
+    // A config edit under a live ledger used to half-apply: anchor and spacing
+    // stayed frozen while levels/size/tp_grids took effect immediately, so one
+    // position could run on two grid definitions. Refuse to absorb that.
+    let fingerprint = params_fingerprint(params);
+    if ledger.params_fingerprint.is_empty() {
+        // First run after the field was introduced: adopt the current config.
+        ledger.params_fingerprint = fingerprint;
+    } else if ledger.params_fingerprint != fingerprint && ledger.phase == GridPhase::Running {
+        ledger.halt_reason = format!(
+            "params_changed [{}]",
+            changed_params(&ledger.params_fingerprint, &fingerprint).join("; ")
+        );
+        ledger.phase = GridPhase::Halted;
+        for intent in ledger.intents.iter_mut() {
+            if intent.kind == IntentKind::Entry {
+                intent.cancel_requested = true;
+            }
+        }
     }
 
     // Canonical event order: the long and short calls of a neutral ledger see
@@ -521,7 +630,7 @@ pub fn step(
         } else if ledger.phase == GridPhase::Closing {
             closes.extend(plan_flatten(params, side, book, exchange, &ledger));
         } else {
-            closes.extend(plan_takes(params, side, exchange, now_ms, &mut ledger));
+            closes.extend(plan_takes(params, side, now_ms, &mut ledger));
         }
     }
     if params.direction_mode == DirectionMode::Neutral {
@@ -1467,7 +1576,6 @@ fn mark_tp_placed(ledger: &mut GridLedger, params: &UniversalGridParams, side: B
 fn plan_takes(
     params: &UniversalGridParams,
     side: BookSide,
-    exchange: &ExchangeParams,
     now_ms: u64,
     ledger: &mut GridLedger,
 ) -> Vec<Order> {
@@ -1533,15 +1641,59 @@ fn plan_takes(
         placed_new = true;
         mark_tp_placed(ledger, params, side, now_ms);
     }
-    if gate_open {
-        for intent in ledger.intents.iter_mut() {
-            if intent.kind != IntentKind::Tp || intent.book_side != side || intent.carried {
+    // Spec §5.3: place the incoming take-profit first, and only cancel the far
+    // one once the replacement is confirmed resting. Phase 1 has no ack
+    // handshake, so the snapshot's `seen` flag stands in for the ack. Until
+    // then the displaced orders stay in the ideal set, which keeps the position
+    // protected instead of opening a naked window.
+    let keep: Vec<u64> = chosen.iter().map(|index| ledger.lots[*index].id).collect();
+    let replacements_confirmed = chosen.iter().all(|index| {
+        let lot_id = ledger.lots[*index].id;
+        ledger.intents.iter().any(|intent| {
+            intent.kind == IntentKind::Tp
+                && intent.book_side == side
+                && intent.lot_id == lot_id
+                && !intent.cancel_requested
+                && intent.seen
+        })
+    });
+    if !replacements_confirmed {
+        for intent in ledger.intents.iter() {
+            if intent.kind != IntentKind::Tp
+                || intent.book_side != side
+                || intent.carried
+                || intent.cancel_requested
+                || keep.contains(&intent.lot_id)
+            {
                 continue;
             }
-            let still = orders.iter().any(|(price, _)| same_price(*price, intent.price, exchange.price_step));
-            if !still {
-                intent.cancel_requested = true;
+            // Only keep it while the lot is still there; a closed lot must not
+            // leave a sell order with nothing behind it.
+            let Some(lot) = ledger
+                .lots
+                .iter()
+                .find(|lot| lot.id == intent.lot_id && lot.qty > QTY_EPS)
+            else {
+                continue;
+            };
+            let remaining = (intent.qty - intent.filled_qty).max(0.0).min(lot.qty);
+            if remaining > QTY_EPS {
+                orders.push((intent.price, remaining));
             }
+        }
+    }
+    if gate_open && replacements_confirmed {
+        // Match by lot id, not by price: two lots can share a take-profit price,
+        // and a price match would keep an order the exchange is about to cancel.
+        for intent in ledger.intents.iter_mut() {
+            if intent.kind != IntentKind::Tp
+                || intent.book_side != side
+                || intent.carried
+                || keep.contains(&intent.lot_id)
+            {
+                continue;
+            }
+            intent.cancel_requested = true;
         }
     }
     if ledger.carried_qty > QTY_EPS && ledger.carried_side == side {
@@ -1638,6 +1790,70 @@ fn signed_order(side: BookSide, price: f64, qty: f64, entry: bool) -> Order {
     }
 }
 
+/// Whether an expired gate on this side would actually unlock something.
+///
+/// Without this, a fully placed grid with every lot protected keeps asking to be
+/// woken at the next gate opening just to do nothing.
+fn side_has_pending_work(
+    params: &UniversalGridParams,
+    ledger: &GridLedger,
+    side: BookSide,
+    now_ms: u64,
+) -> bool {
+    let levels = level_count(params, side);
+    if levels > 0 {
+        let max_n = if params.max_active_entries <= 0.0 {
+            levels as usize
+        } else {
+            params.max_active_entries as usize
+        };
+        let live_entries = ledger
+            .intents
+            .iter()
+            .filter(|intent| {
+                intent.kind == IntentKind::Entry
+                    && intent.book_side == side
+                    && intent.generation == ledger.generation
+                    && !intent.cancel_requested
+                    && (intent.seen || now_ms.saturating_sub(intent.placed_ms) < SNAPSHOT_GRACE_MS)
+            })
+            .count();
+        if live_entries < max_n {
+            return true;
+        }
+    }
+    let mut lots: Vec<&GridLot> = ledger
+        .lots
+        .iter()
+        .filter(|lot| lot.book_side == side && lot.qty > QTY_EPS)
+        .collect();
+    if lots.is_empty() {
+        return false;
+    }
+    lots.sort_by(|left, right| {
+        if is_long(side) {
+            left.tp_price
+                .partial_cmp(&right.tp_price)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        } else {
+            right
+                .tp_price
+                .partial_cmp(&left.tp_price)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        }
+    });
+    let slots = params.max_active_tp.max(0.0) as usize;
+    lots.into_iter().take(slots).any(|lot| {
+        !ledger.intents.iter().any(|intent| {
+            intent.kind == IntentKind::Tp
+                && intent.book_side == side
+                && intent.lot_id == lot.id
+                && !intent.cancel_requested
+                && (intent.seen || now_ms.saturating_sub(intent.placed_ms) < SNAPSHOT_GRACE_MS)
+        })
+    })
+}
+
 fn wakeup_ms(params: &UniversalGridParams, ledger: &GridLedger, now_ms: u64) -> Option<u64> {
     if ledger.phase != GridPhase::Running {
         return None;
@@ -1645,19 +1861,25 @@ fn wakeup_ms(params: &UniversalGridParams, ledger: &GridLedger, now_ms: u64) -> 
     let mut next: Option<u64> = None;
     let entry_cooldown_ms = (params.cooldown_seconds * 1000.0) as u64;
     let tp_cooldown_ms = (params.tp_cooldown_seconds * 1000.0) as u64;
-    let mut candidates = vec![
-        ledger.last_entry_ms.saturating_add(entry_cooldown_ms),
-        ledger.last_tp_ms.saturating_add(tp_cooldown_ms),
-    ];
-    if params.direction_mode == DirectionMode::Neutral {
-        // Each side keeps its own gates; the short side must not sleep through
-        // its own expiry just because the long side is still cooling down.
-        candidates.push(ledger.short_last_entry_ms.saturating_add(entry_cooldown_ms));
-        candidates.push(ledger.short_last_tp_ms.saturating_add(tp_cooldown_ms));
-    }
-    for candidate in candidates {
-        if candidate > now_ms {
-            next = Some(next.map(|value| value.min(candidate)).unwrap_or(candidate));
+    for side in active_sides(params) {
+        if !side_has_pending_work(params, ledger, side, now_ms) {
+            continue;
+        }
+        let (last_entry, last_tp) =
+            if side == BookSide::Short && params.direction_mode == DirectionMode::Neutral {
+                // Each side keeps its own gates; the short side must not sleep
+                // through its own expiry because the long side is cooling down.
+                (ledger.short_last_entry_ms, ledger.short_last_tp_ms)
+            } else {
+                (ledger.last_entry_ms, ledger.last_tp_ms)
+            };
+        for candidate in [
+            last_entry.saturating_add(entry_cooldown_ms),
+            last_tp.saturating_add(tp_cooldown_ms),
+        ] {
+            if candidate > now_ms {
+                next = Some(next.map(|value| value.min(candidate)).unwrap_or(candidate));
+            }
         }
     }
     let mut retry_buckets = vec![ledger.retry_not_before.as_slice()];
@@ -1909,6 +2131,114 @@ mod tests {
             resumed.ledger.intents.iter().filter(|intent| intent.kind == IntentKind::Tp).count(),
             1
         );
+    }
+
+    #[test]
+    fn take_profit_replacement_places_the_near_order_before_cancelling_the_far_one() {
+        // Spec §5.3: the incoming take-profit goes out first; the displaced one
+        // is only cancelled once the replacement is confirmed resting. The far
+        // order must therefore stay in the ideal set for one beat, otherwise the
+        // position is naked between the cancel and the new placement.
+        let mut params = long_params();
+        params.max_active_entries = 10.0;
+        params.cooldown_seconds = 0.0;
+        params.tp_cooldown_seconds = 0.0;
+        let started = drive(&params, GridLedger::default(), 0, 100.0, 100.2, 0.0, &[], &[], true);
+        let resting_entries = opens_from(&started.entries);
+
+        let near_entry = vec![GridFill {
+            trade_id: "e99".into(),
+            timestamp_ms: 1_000,
+            price: 99.0,
+            qty: 1.0,
+            is_entry: true,
+            book_side: BookSide::Long,
+        }];
+        let open_after_near: Vec<GridOpenOrder> = resting_entries
+            .iter()
+            .filter(|order| (order.price - 99.0).abs() > 1e-9)
+            .cloned()
+            .collect();
+        let one_lot = drive(&params, started.ledger, 2_000, 100.0, 100.2, 1.0, &near_entry, &open_after_near, true);
+        assert_eq!(one_lot.ledger.lots.len(), 1);
+        let far_tp = one_lot.ledger.lots[0].tp_price;
+        assert!((far_tp - 100.0).abs() < 1e-9);
+        let mut open_with_far_tp = open_after_near.clone();
+        open_with_far_tp.push(GridOpenOrder {
+            price: far_tp,
+            qty: 1.0,
+            is_entry: false,
+            book_side: BookSide::Long,
+        });
+
+        let deeper_entry = vec![GridFill {
+            trade_id: "e98".into(),
+            timestamp_ms: 3_000,
+            price: 98.0,
+            qty: 1.0,
+            is_entry: true,
+            book_side: BookSide::Long,
+        }];
+        let two_lots = drive(&params, one_lot.ledger, 4_000, 100.0, 100.2, 2.0, &deeper_entry, &open_with_far_tp, true);
+        assert_eq!(two_lots.ledger.lots.len(), 2);
+        let near_tp = two_lots.ledger.lots.iter().map(|lot| lot.tp_price).fold(f64::MAX, f64::min);
+        assert!((near_tp - 99.0).abs() < 1e-9);
+        let mut placed: Vec<f64> = two_lots.closes.iter().map(|order| order.price).collect();
+        placed.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(
+            placed,
+            vec![near_tp, far_tp],
+            "the displaced take-profit must stay resting until the replacement is seen"
+        );
+
+        let mut open_both = open_with_far_tp.clone();
+        open_both.push(GridOpenOrder {
+            price: near_tp,
+            qty: 1.0,
+            is_entry: false,
+            book_side: BookSide::Long,
+        });
+        let settled = drive(&params, two_lots.ledger, 5_000, 100.0, 100.2, 2.0, &[], &open_both, true);
+        let settled_prices: Vec<f64> = settled.closes.iter().map(|order| order.price).collect();
+        assert_eq!(settled_prices, vec![near_tp]);
+        let far_intent = settled
+            .ledger
+            .intents
+            .iter()
+            .find(|intent| intent.kind == IntentKind::Tp && (intent.price - far_tp).abs() < 1e-9);
+        assert!(
+            far_intent.map(|intent| intent.cancel_requested).unwrap_or(true),
+            "the far take-profit is cancelled only after the near one is confirmed"
+        );
+    }
+
+    #[test]
+    fn parameter_change_halts_and_names_the_field() {
+        let params = long_params();
+        let started = drive(&params, GridLedger::default(), 0, 100.0, 100.2, 0.0, &[], &[], true);
+        assert_eq!(started.ledger.phase, GridPhase::Running);
+        let mut changed = params;
+        changed.spacing_value = 2.0;
+        let update = drive(&changed, started.ledger, 60_000, 100.0, 100.2, 0.0, &[], &[], true);
+        assert_eq!(update.ledger.phase, GridPhase::Halted);
+        assert!(
+            update.ledger.halt_reason.contains("spacing_value"),
+            "halt reason should name the changed field, got {}",
+            update.ledger.halt_reason
+        );
+    }
+
+    #[test]
+    fn cooldown_change_does_not_halt() {
+        // Cooldowns only throttle placement, so they stay editable in place.
+        let params = long_params();
+        let started = drive(&params, GridLedger::default(), 0, 100.0, 100.2, 0.0, &[], &[], true);
+        let mut changed = params;
+        changed.cooldown_seconds = 30.0;
+        changed.tp_cooldown_seconds = 15.0;
+        changed.reject_backoff_seconds = 5.0;
+        let update = drive(&changed, started.ledger, 60_000, 100.0, 100.2, 0.0, &[], &[], true);
+        assert_eq!(update.ledger.phase, GridPhase::Running);
     }
 
     #[test]
@@ -2699,5 +3029,28 @@ mod tests {
         );
         // Long gate expired at 300s, the short gate opens at 400s.
         assert_eq!(update.next_wakeup_ms, Some(400_000));
+    }
+
+    #[test]
+    fn wakeup_is_none_when_every_slot_is_already_placed() {
+        // Nothing is waiting on a gate: entries are at their cap and there is no
+        // lot to protect, so asking to be woken at the next gate opening would
+        // only buy an empty cycle.
+        let mut params = long_params();
+        params.max_active_entries = 3.0;
+        params.cooldown_seconds = 300.0;
+        params.tp_cooldown_seconds = 60.0;
+        let started = drive(&params, GridLedger::default(), 0, 100.0, 100.2, 0.0, &[], &[], true);
+        assert_eq!(
+            started
+                .ledger
+                .intents
+                .iter()
+                .filter(|intent| intent.kind == IntentKind::Entry)
+                .count(),
+            3
+        );
+        assert!(started.ledger.lots.is_empty());
+        assert_eq!(started.next_wakeup_ms, None);
     }
 }

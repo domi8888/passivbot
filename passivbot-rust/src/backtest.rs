@@ -3174,15 +3174,24 @@ impl<'a> Backtest<'a> {
         let mut open = Vec::new();
         for (is_entry, orders) in [(true, &bundle.entries), (false, &bundle.closes)] {
             for order in orders {
-                let filled = fills.iter().any(|fill| {
-                    fill.is_entry == is_entry && (fill.price - order.order.price).abs() <= 1e-6
-                });
-                if filled {
+                // Subtract what already filled instead of dropping the whole
+                // order: under a partial-fill model the remainder is still
+                // resting, and the ledger must see it.
+                let filled_qty: f64 = fills
+                    .iter()
+                    .filter(|fill| {
+                        fill.is_entry == is_entry
+                            && (fill.price - order.order.price).abs() <= 1e-6
+                    })
+                    .map(|fill| fill.qty)
+                    .sum();
+                let remaining = order.order.qty.abs() - filled_qty;
+                if remaining <= 1e-9 {
                     continue;
                 }
                 open.push(crate::strategies::universal_grid::GridOpenOrder {
                     price: order.order.price,
-                    qty: order.order.qty.abs(),
+                    qty: remaining,
                     is_entry,
                     book_side: if order.order.order_type.is_long() {
                         crate::strategies::universal_grid::BookSide::Long

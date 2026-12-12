@@ -316,8 +316,12 @@ pub fn strategy_initial_qty_pct(params: &StrategyParams) -> f64 {
         StrategyParams::TrailingMartingale(params) => params.entry.initial_qty_pct,
         StrategyParams::EmaAnchor(params) => params.base_qty_pct,
         StrategyParams::TrailingGridV7(params) => params.entry.initial_qty_pct,
-        // Stand-in fraction so min-cost math stays finite. Live startup turns that filter off.
-        StrategyParams::UniversalGrid(_) => 0.01,
+        // Universal grid has no single "initial qty pct": size comes from
+        // `qty_value`/`equity_pct` and varies per level. This is a floor, not an
+        // estimate, kept only so the min-cost math stays defined. Both live
+        // startup and the backtest entry reject the filter for this kind, so it
+        // never decides whether a symbol trades.
+        StrategyParams::UniversalGrid(_) => 0.002,
     }
 }
 

@@ -90,6 +90,60 @@ def _effective_cooldown_problems(side_cfg: dict, side: str) -> list[str]:
     return problems
 
 
+def _ledger_direction_mode(ledger: dict) -> str:
+    """Direction mode recorded in the ledger's parameter fingerprint."""
+    fingerprint = str(ledger.get("params_fingerprint") or "")
+    for item in fingerprint.split(";"):
+        key, _, value = item.partition("=")
+        if key == "direction_mode":
+            return value
+    return ""
+
+
+_MODE_CHECKED: set[tuple[str, str]] = set()
+
+
+def _stale_mode_problems(state_path: str, coin: str, mode: str) -> list[str]:
+    """Reject a state file whose ledgers belong to another direction mode.
+
+    Switching direction_mode is a structural change, not a tuning tweak: the old
+    ledger describes a different grid, and because the key is never read again it
+    would revive unchanged when the operator switches back. A new position must
+    start from a new state path.
+    """
+    if not coin or mode not in {"long", "short", "neutral"}:
+        return []
+    # The config is fixed for the life of a process, so one pass is enough; this
+    # keeps the per-cycle startup check from reading the state file twice.
+    cache_key = (state_path, mode)
+    if cache_key in _MODE_CHECKED:
+        return []
+    try:
+        state = load_state(state_path)
+    except (OSError, ValueError):
+        return []
+    expected = f"{coin}:{mode}"
+    problems: list[str] = []
+    for key, ledger in (state.get("sides") or {}).items():
+        if not str(key).startswith(f"{coin}:"):
+            continue
+        if key != expected:
+            problems.append(
+                f"state file {state_path} holds ledger {key} but direction_mode is {mode}; "
+                "switching direction_mode needs a new state path (start a new position)"
+            )
+            continue
+        if not isinstance(ledger, dict):
+            continue
+        recorded = _ledger_direction_mode(ledger)
+        if recorded and recorded != mode:
+            problems.append(
+                f"ledger {key} was created with direction_mode={recorded} but the config says {mode}; "
+                "use a new state path (start a new position)"
+            )
+    return problems
+
+
 def validate_startup(config: dict) -> None:
     """Reject a universal_grid config that would let the outer bot rewrite orders."""
     live = config.get("live") or {}
@@ -163,6 +217,8 @@ def validate_startup(config: dict) -> None:
     short_mode = grids["short"].get("direction_mode")
     if long_mode != short_mode:
         problems.append("long and short universal_grid direction_mode must match")
+    if isinstance(state_path, str) and os.path.isabs(state_path) and isinstance(long_mode, str):
+        problems.extend(_stale_mode_problems(state_path, coin, long_mode))
     if long_mode == "neutral":
         # Both per-side calls must see the same ledger and the same params, and
         # both sides must be enabled; otherwise the two copies drift apart.
@@ -175,6 +231,44 @@ def validate_startup(config: dict) -> None:
             )
     if problems:
         raise ValueError("universal_grid startup rejected: " + "; ".join(problems))
+
+
+_LOCK_HANDLES: dict[str, Any] = {}
+
+
+def acquire_instance_lock(path: str | Path) -> None:
+    """Take a process-lifetime exclusive lock beside the state file.
+
+    Two bots pointed at the same state path silently overwrite each other's
+    ledger, which looks like random halts and lost lots. The second instance has
+    to fail loudly instead. The lock is released by the OS when the process
+    exits, so a crash never leaves it stuck.
+    """
+    resolved = str(Path(path).resolve())
+    if resolved in _LOCK_HANDLES:
+        return
+    lock_path = Path(resolved).with_name(Path(resolved).name + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    handle = lock_path.open("a+")
+    try:
+        import fcntl
+    except ImportError:
+        # No advisory locking on this platform; keep the handle and carry on.
+        _LOCK_HANDLES[resolved] = handle
+        return
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        handle.close()
+        raise ValueError(
+            f"universal_grid state {resolved} is already in use by another instance "
+            f"(lock: {lock_path}); give each instance its own state path"
+        ) from exc
+    handle.seek(0)
+    handle.truncate()
+    handle.write(f"pid={os.getpid()}\n")
+    handle.flush()
+    _LOCK_HANDLES[resolved] = handle
 
 
 def load_state(path: str | Path) -> dict[str, Any]:
@@ -190,7 +284,9 @@ def load_state(path: str | Path) -> dict[str, Any]:
 def save_state(path: str | Path, payload: dict[str, Any]) -> None:
     file_path = Path(path)
     file_path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = file_path.with_suffix(file_path.suffix + ".tmp")
+    # Per-process temp name: a fixed `.tmp` makes two writers fight over the
+    # same file even when the final rename is atomic.
+    temporary = file_path.with_name(f"{file_path.name}.{os.getpid()}.tmp")
     data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
     with temporary.open("wb") as handle:
         handle.write(data)

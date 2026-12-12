@@ -18194,6 +18194,7 @@ class Passivbot:
         grid_neutral = False
         if strategy_kind == "universal_grid":
             from universal_grid_state import (
+                acquire_instance_lock,
                 fills_for_side,
                 ledger_for,
                 load_state,
@@ -18204,6 +18205,7 @@ class Passivbot:
 
             validate_startup(config if isinstance(config, dict) else {})
             grid_state_path = (config.get("live") or {}).get("universal_grid_state_path")
+            acquire_instance_lock(grid_state_path)
             grid_state = load_state(grid_state_path)
             grid_cfg = (((config or {}).get("bot") or {}).get("long") or {}).get(
                 "strategy"

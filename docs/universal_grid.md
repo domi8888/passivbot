@@ -31,6 +31,41 @@ The grid owns every order on its symbol, so the outer bot must not rewrite them:
 `coin_overrides` for the approved coin. TWEL **entry** gating may stay enabled as a
 portfolio-level backstop; only the TWEL enforcer must be off.
 
+The backtest entry applies the same min-cost rule: `backtest.filter_by_min_effective_cost`
+must be `false` for this kind or `prep_backtest_args` raises. The strategy sizes every level
+itself, so the "initial qty pct" projection that filter relies on does not exist and the gate
+would otherwise decide on a made-up fraction.
+
+## Changing parameters under a live ledger
+
+The ledger stores a fingerprint of the parameters that define the grid. Editing any of them
+under a running instance halts the ledger (`halt_reason` starts with `params_changed` and
+names the fields) instead of half-applying the new config:
+
+| Edited | Effect |
+| --- | --- |
+| `direction_mode` | **Rejected at startup.** Switching mode needs a new `universal_grid_state_path`; the old ledger key is never read again, so it would otherwise revive unchanged when you switch back. |
+| `anchor_mode`, `manual_anchor_price`, `spacing_type`, `spacing_value` | Halt. Anchor and spacing are frozen when the ledger is created, so the new value would silently do nothing. |
+| `levels_down`, `levels_up`, `qty_rule`, `qty_value`, `qty_multiplier`, `tp_grids`, `max_active_tp`, `max_active_entries` | Halt. These take effect immediately, which would mix two grid definitions inside one position. |
+| `move_mode`, `move_trigger_grids`, stop / take-profit triggers, `carried_*`, `fee_rate` | Halt. |
+| `cooldown_seconds`, `tp_cooldown_seconds`, `reject_backoff_seconds` | **Safe to edit in place.** They only throttle placement. |
+
+Recovery is the same as any other halt: reconcile the position, stop the instance, start a
+new one (carried positions go through `carried_mode`). Do not edit the state file.
+
+## Take-profit replacement
+
+`max_active_tp` caps how many take-profits rest at once, so when a nearer lot appears the far
+order has to be displaced. The kernel follows the spec's place-then-cancel order: the incoming
+take-profit goes out first, and the displaced one is cancelled only after the snapshot confirms
+the replacement is resting (`seen`). Until then the displaced order stays in the ideal set, so
+the position is never left without protection. The cost is a brief `max_active_tp + 1` resting
+count, which the spec allows.
+
+A lot that is merely waiting for the take-profit gate (`tp_cooldown_seconds`) is a different
+case: it stays unprotected until the gate opens, and `next_wakeup_ms` schedules a wakeup at
+that instant. That is the documented placement-rate behaviour, not a replacement.
+
 ## Units
 
 - `spacing_value` is a price (`fixed_price`) or a fraction of the anchor (`fixed_pct`).
@@ -73,9 +108,11 @@ portfolio-level backstop; only the TWEL enforcer must be off.
 }
 ```
 
-`configs/examples/universal_grid.json` is the complete parameter reference. Both sides carry
-the same `universal_grid` block; in `neutral` mode the two blocks must be **identical** and
-both sides must list the symbol.
+`configs/examples/universal_grid.json` carries the full parameter set plus a `_notes` array
+with the checklist and the unit reminders (JSON has no comments). It is a **fragment**, not a
+runnable config: start from the default template and replace the `live` / `bot` keys shown
+there. Both sides carry the same `universal_grid` block; in `neutral` mode the two blocks must
+be **identical** and both sides must list the symbol.
 
 ## Neutral mode
 
@@ -90,20 +127,36 @@ advancing for that side.
 The ledger is written atomically after every planning cycle. `phase` is one of `running`,
 `halted`, `closing`, `stopped`.
 
+The live loop takes an exclusive lock on `<state_path>.lock` for the life of the process, so
+a second bot pointed at the same state path fails at startup instead of silently overwriting
+the ledger. Give every instance its own state path. The lock is released by the OS on exit,
+so a crash never leaves it stuck.
+
 - `halted` is terminal until an operator intervenes. The reason is written to
   `halt_reason` and logged once by the live loop (`[universal_grid] ... halted: ...`).
   Common reasons: `position_mismatch` (fills or positions the ledger cannot attribute),
-  `stopped_with_position` (a fill landed after the instance stopped), or a grid-line
-  validation failure from a move.
+  `stopped_with_position` (a fill landed after the instance stopped), `params_changed`
+  (the config was edited under a live ledger), or a grid-line validation failure from a move.
 - A halted ledger **keeps managing existing take-profits** and still honors `close_all`
   exit triggers (timeout / stop-loss / PnL), but never opens or moves again.
 - Recovery: inspect the reason, reconcile the position manually, then stop the instance and
   start a **new instance** with corrected parameters. Carried positions go through
   `carried_mode` on the new instance. Editing the state file in place is not supported.
 
+### Manual trades and other bots on the same symbol
+
+The ledger attributes every fill it is fed. A manual trade, or a second bot, on the same
+symbol and account is indistinguishable from the grid's own fills, so it will land as an
+unattributable quantity and halt the ledger. Either keep the symbol exclusive to this
+instance or route discretionary trades through another account. `panic` and `manual` modes
+bypass the kernel, which leaves the ledger stale; after either one, expect a
+`position_mismatch` halt and plan a restart with a new instance rather than resuming.
+
 ## Backtest and live differences
 
 The simulator fills every limit order at its own price and in full. Live GTC limits can
 trade through their price (recorded at the actual fill price) and can partially fill; the
-ledger handles both, but a backtest cannot reproduce them. See the spec section 12 in the
-strategy lab notes for the full deviation list.
+ledger handles both, but a backtest cannot reproduce them. A partially filled order keeps
+its remaining quantity resting in the captured snapshot, but the simulator's full-fill model
+means this path is rarely exercised in a backtest. See the spec section 12 in the strategy
+lab notes for the full deviation list.

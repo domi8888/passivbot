@@ -95,6 +95,22 @@ def test_startup_rejects_adaptive_entry_cooldown_weights():
         validate_startup(config)
 
 
+def test_instance_lock_rejects_a_second_owner(tmp_path):
+    import universal_grid_state as ugs
+
+    path = tmp_path / "universal_grid_state.json"
+    ugs.acquire_instance_lock(path)
+    held = dict(ugs._LOCK_HANDLES)
+    try:
+        # Simulate a second process: no cached handle, same state path.
+        ugs._LOCK_HANDLES.clear()
+        with pytest.raises(ValueError, match="already in use"):
+            ugs.acquire_instance_lock(path)
+    finally:
+        ugs._LOCK_HANDLES.clear()
+        ugs._LOCK_HANDLES.update(held)
+
+
 def test_state_roundtrip_is_atomic_and_keeps_wakeup(tmp_path):
     path = tmp_path / "instance" / "universal_grid_state.json"
     state = {"sides": {}}
@@ -113,7 +129,7 @@ def test_state_roundtrip_is_atomic_and_keeps_wakeup(tmp_path):
     loaded = load_state(path)
     assert wakeup == 1_700_000_000_000
     assert loaded["sides"]["BTC/USDC:USDC:long"]["anchor"] == 100.0
-    assert not path.with_suffix(path.suffix + ".tmp").exists()
+    assert not list(path.parent.glob("*.tmp")), "the temp file must be renamed away"
 
 
 class _Fill:
@@ -195,3 +211,71 @@ def test_startup_sees_coin_override_re_enabling_hsl():
     config["coin_overrides"] = {"BTC": {"bot": {"long": {"hsl": {"enabled": True}}}}}
     with pytest.raises(ValueError, match="hsl.enabled"):
         validate_startup(config)
+
+
+def test_startup_rejects_ledger_from_another_direction_mode(tmp_path):
+    # Switching direction_mode is a structural change: the old ledger key is
+    # never read again, so it would revive unchanged if the operator switched
+    # back. Require a new state path instead of silently reusing it.
+    state_path = tmp_path / "universal_grid_state.json"
+    save_state(state_path, {"sides": {"BTC:neutral": {"anchor": 100.0}}})
+    config = _example()
+    config["live"]["universal_grid_state_path"] = str(state_path)
+    with pytest.raises(ValueError, match="new state path"):
+        validate_startup(config)
+
+
+def test_startup_rejects_ledger_recorded_with_another_mode(tmp_path):
+    state_path = tmp_path / "universal_grid_state.json"
+    save_state(
+        state_path,
+        {
+            "sides": {
+                "BTC:long": {
+                    "anchor": 100.0,
+                    "params_fingerprint": "direction_mode=neutral;spacing_value=1",
+                }
+            }
+        },
+    )
+    config = _example()
+    config["live"]["universal_grid_state_path"] = str(state_path)
+    with pytest.raises(ValueError, match="direction_mode=neutral"):
+        validate_startup(config)
+
+
+def test_startup_accepts_matching_ledger(tmp_path):
+    state_path = tmp_path / "universal_grid_state.json"
+    save_state(
+        state_path,
+        {"sides": {"BTC:long": {"anchor": 100.0, "params_fingerprint": "direction_mode=long"}}},
+    )
+    config = _example()
+    config["live"]["universal_grid_state_path"] = str(state_path)
+    validate_startup(config)
+
+
+def test_backtest_rejects_universal_grid_with_min_cost_filter():
+    # The min-cost gate projects "balance x exposure x initial qty pct", but the
+    # grid sizes every level itself. Live startup forces the filter off; the
+    # backtest must refuse it too instead of deciding on a made-up fraction.
+    from backtest import prep_backtest_args
+    from config_utils import get_template_config
+
+    config = get_template_config()
+    config["live"]["strategy_kind"] = "universal_grid"
+    config["backtest"]["coins"] = {"binance": ["BTC/USDT:USDT"]}
+    config["backtest"]["filter_by_min_effective_cost"] = True
+    mss = {
+        "BTC/USDT:USDT": {
+            "maker": 0.0001,
+            "taker": 0.0005,
+            "qty_step": 0.001,
+            "price_step": 0.1,
+            "min_qty": 0.001,
+            "min_cost": 10.0,
+            "c_mult": 1.0,
+        }
+    }
+    with pytest.raises(ValueError, match="filter_by_min_effective_cost"):
+        prep_backtest_args(config, mss, "binance", is_runtime_compiled=True)

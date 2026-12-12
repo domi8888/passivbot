@@ -2700,6 +2700,18 @@ def prep_backtest_args(
             raise ValueError(
                 "backtest.liquidation_threshold must satisfy 0.0 <= x < 1.0"
             )
+        if (
+            str(strategy_kind) == "universal_grid"
+            and bool(
+                require_config_value(config, "backtest.filter_by_min_effective_cost")
+            )
+        ):
+            raise ValueError(
+                "backtest.filter_by_min_effective_cost must be false for universal_grid: "
+                "the strategy sizes every level itself (qty_value / equity_pct), so the "
+                "initial-qty-pct projection this filter relies on does not exist and the "
+                "gate would decide on a made-up number. Live startup enforces the same rule."
+            )
         btc_collateral_cap = float(
             require_config_value(config, "backtest.btc_collateral_cap")
         )

@@ -237,6 +237,26 @@ Clean migrations write canonical v8 shape with `live.strategy_kind = "trailing_g
   - This is the initial sizing fraction used by min-effective-cost checks when
     `live.strategy_kind = "trailing_martingale"`.
 
+### Universal Grid
+
+`universal_grid` is the fourth strategy kind: a passive per-symbol grid with a per-lot
+ledger, frozen take-profits, entry/TP rate gates, and optional anchor moves. Its parameters
+live under `bot.<side>.strategy.universal_grid`.
+
+It is not a drop-in swap for the trailing strategies. It owns every order on its symbol and
+requires its own prerequisites: `hedge_mode` on, `market_orders_allowed` off,
+`filter_by_min_effective_cost` off (in `live` **and** in `backtest`), HSL / unstuck / the TWEL
+enforcer / the outer entry cooldown off, `max_realized_loss_pct >= 1`, exactly one approved
+symbol, and an absolute `live.universal_grid_state_path`. Startup rejects the config when any
+of these is missing. The optimizer refuses this kind on both the CPU and GPU paths.
+
+Editing grid geometry (`spacing_value`, `levels_*`, `qty_*`, `tp_grids`, `anchor_*`,
+`direction_mode`, …) under a live ledger halts it; only the cooldowns may be edited in place.
+`direction_mode` changes require a new state path.
+
+See [universal_grid.md](universal_grid.md) for the prerequisite table, units, parameter-change
+rules, take-profit replacement, and halted-ledger recovery.
+
 ### Trailing Martingale Closes
 
 Close threshold/retracement mirrors entries, but close threshold is additive so it can intentionally move through break-even or negative markup as wallet exposure rises.

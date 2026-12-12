@@ -33,6 +33,30 @@ since the latest release tag; these features may already be available when insta
   historical fill.
 - `neutral` `universal_grid` now keeps one shared ledger and requires identical side
   parameters, so the two per-side calls cannot drift apart.
+- `universal_grid` take-profit replacement now places the incoming order before cancelling the
+  displaced one, waiting for the snapshot to confirm the replacement is resting instead of
+  cancelling straight away. The displaced order stays in the ideal set until then, so a
+  position is never left without a take-profit. Cleanup matches by lot id rather than price,
+  which previously kept an order the exchange was about to cancel when two lots shared a
+  take-profit price.
+- `universal_grid` refuses to absorb a parameter edit under a live ledger: the ledger stores a
+  fingerprint of the grid-geometry parameters and halts with a field-level diff
+  (`params_changed [...]`) when they change. Anchor and spacing used to be frozen silently
+  while levels/size/`tp_grids` applied immediately, mixing two grid definitions in one
+  position. Cooldowns stay editable in place.
+- `universal_grid` rejects a `direction_mode` change at startup. Switching modes needs a new
+  `universal_grid_state_path`; the old ledger key was never read again, so it would revive
+  unchanged when switching back. The check also covers a ledger whose recorded mode differs
+  from the configured one.
+- `universal_grid` state files are now locked for the life of the process. A second instance
+  pointed at the same path fails at startup instead of silently overwriting the ledger, and the
+  temp file name carries the pid so two writers cannot collide on it.
+- Reject `backtest.filter_by_min_effective_cost` for `universal_grid` in `prep_backtest_args`,
+  matching the live startup rule. The strategy has no "initial qty pct", so the filter used to
+  decide on a made-up fraction; the stand-in value is now documented as a floor only.
+- `universal_grid` only schedules a gate wakeup when a gate would actually unlock work, and
+  the backtest open-order snapshot subtracts partially filled quantity instead of dropping the
+  whole order.
 
 - Monitor fill payloads now carry `fee_source`/`fee_quality` alongside `fee`, so downstream
   consumers can tell a genuinely reported zero fee apart from a missing one (previously both
