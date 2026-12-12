@@ -227,6 +227,14 @@ pub struct GridLedger {
     /// the host reports them so the operator can step in.
     #[serde(default)]
     pub dead_lots: Vec<u64>,
+    /// Consecutive Closing cycles in which this side's venue position read
+    /// zero while the ledger still listed lots/carried on it. The phantom drop
+    /// only fires after two in a row, so one stale zero snapshot cannot wipe
+    /// lots and their resting take-profits.
+    #[serde(default)]
+    pub flat_streak_long: u32,
+    #[serde(default)]
+    pub flat_streak_short: u32,
 }
 
 fn default_burst() -> bool {
@@ -268,6 +276,8 @@ impl Default for GridLedger {
             ignored_short_qty: 0.0,
             tp_reject_strikes: Vec::new(),
             dead_lots: Vec::new(),
+            flat_streak_long: 0,
+            flat_streak_short: 0,
         }
     }
 }
@@ -567,6 +577,7 @@ pub fn step(
     open_orders: &[GridOpenOrder],
     ledger: GridLedger,
     wants_entries: bool,
+    wants_closes: bool,
     call_side: BookSide,
 ) -> Result<GridUpdate, String> {
     let mut ledger = ledger;
@@ -633,6 +644,14 @@ pub fn step(
         if exit_triggered(params, &ledger, book, now_ms) {
             // close_all exits stay reachable from the halted state; otherwise a
             // stuck ledger would keep a live position forever.
+            // A fresh Closing episode needs two consecutive zero readings
+            // again before any phantom drop (see the Closing branch below).
+            // A Halted -> Closing flip within the same episode must keep the
+            // running streak, or the check/exit cycle would reset it forever.
+            if ledger.phase == GridPhase::Running {
+                ledger.flat_streak_long = 0;
+                ledger.flat_streak_short = 0;
+            }
             ledger.phase = GridPhase::Closing;
             if ledger.halt_reason.is_empty() {
                 // Keep the first reason. A mismatch halt that later exits on
@@ -664,30 +683,46 @@ pub fn step(
             let position_qty = if side == BookSide::Long { long_qty } else { short_qty };
             let residual = ledger.lots.iter().any(|lot| lot.book_side == side)
                 || (ledger.carried_side == side && ledger.carried_qty > QTY_EPS);
+            let streak = if side == BookSide::Long {
+                &mut ledger.flat_streak_long
+            } else {
+                &mut ledger.flat_streak_short
+            };
             if position_qty <= QTY_EPS && residual {
                 // The venue holds nothing on this side but the ledger still
                 // lists lots or a carried position (the ledger over-counted).
-                // Sending orders cannot make progress here, so drop the phantom
-                // entries: Closing can then reach Stopped instead of bouncing
-                // between Closing and Halted forever with a residual it can
-                // never flatten. Only the take-profit intents go with the lots;
-                // an entry intent that was already cancelled may still trade
-                // before the cancel is confirmed, so `finalize_intents` keeps
-                // owning those until they resolve.
-                ledger.lots.retain(|lot| lot.book_side != side);
-                ledger
-                    .intents
-                    .retain(|intent| !(intent.book_side == side && intent.kind == IntentKind::Tp));
-                prune_lot_marks(&mut ledger);
-                if ledger.carried_side == side {
-                    ledger.carried_qty = 0.0;
+                // Sending orders cannot make progress here, so after two
+                // consecutive zero readings drop the phantom entries: Closing
+                // can then reach Stopped instead of bouncing between Closing
+                // and Halted forever with a residual it can never flatten.
+                // Two readings, not one, because a single stale zero snapshot
+                // must not wipe lots and their resting take-profits. Only the
+                // take-profit intents go with the lots; an entry intent that
+                // was already cancelled may still trade before the cancel is
+                // confirmed, so `finalize_intents` keeps owning those until
+                // they resolve. This cleanup emits no orders, so it runs even
+                // when `wants_closes` is false.
+                *streak = streak.saturating_add(1);
+                if *streak >= 2 {
+                    *streak = 0;
+                    ledger.lots.retain(|lot| lot.book_side != side);
+                    ledger.intents.retain(|intent| {
+                        !(intent.book_side == side && intent.kind == IntentKind::Tp)
+                    });
+                    prune_lot_marks(&mut ledger);
+                    if ledger.carried_side == side {
+                        ledger.carried_qty = 0.0;
+                    }
                 }
-            } else if position_qty > QTY_EPS {
-                closes.extend(plan_flatten(
-                    params, side, book, exchange, &ledger, position_qty,
-                ));
+            } else {
+                *streak = 0;
+                if wants_closes && position_qty > QTY_EPS {
+                    closes.extend(plan_flatten(
+                        params, side, book, exchange, &ledger, position_qty,
+                    ));
+                }
             }
-        } else {
+        } else if wants_closes {
             closes.extend(plan_takes(params, side, now_ms, &mut ledger));
         }
     }
@@ -768,6 +803,7 @@ pub fn run_request(request: &StrategyRequest<'_>, side: StrategySide) -> Option<
         &orders,
         ledger,
         request.wants_entries,
+        request.wants_closes,
         book_side_of(side),
     )
     .ok()
@@ -1711,7 +1747,12 @@ fn plan_takes(
         .lots
         .iter()
         .enumerate()
-        .filter(|(_, lot)| lot.book_side == side && lot.qty > QTY_EPS)
+        // A dead lot gets no more take-profit attempts, and it must not eat a
+        // slot either: with `max_active_tp = 1` one dead lot would otherwise
+        // block every later lot's take-profit for as long as it stays open.
+        .filter(|(_, lot)| {
+            lot.book_side == side && lot.qty > QTY_EPS && !ledger.dead_lots.contains(&lot.id)
+        })
         .map(|(index, _)| index)
         .collect();
     lots.sort_by(|left, right| {
@@ -1742,9 +1783,21 @@ fn plan_takes(
                 && !intent.cancel_requested
         });
         if has_existing {
-            // The order is resting, so any earlier rejection streak is over.
-            ledger.tp_reject_strikes.retain(|(id, _)| *id != lot_id);
-            ledger.dead_lots.retain(|id| *id != lot_id);
+            // Only an order actually seen in the snapshot ends a rejection
+            // streak. Clearing on the grace window alone would reset the
+            // count every cycle between placement and expiry, so the streak
+            // could never reach the limit at live cycle rates.
+            let resting_seen = ledger.intents.iter().any(|intent| {
+                intent.kind == IntentKind::Tp
+                    && intent.book_side == side
+                    && intent.lot_id == lot_id
+                    && intent.seen
+                    && !intent.cancel_requested
+            });
+            if resting_seen {
+                ledger.tp_reject_strikes.retain(|(id, _)| *id != lot_id);
+                ledger.dead_lots.retain(|id| *id != lot_id);
+            }
             orders.push((price, qty));
             continue;
         }
@@ -2152,6 +2205,7 @@ mod tests {
             open,
             ledger,
             wants_entries,
+            true,
             BookSide::Long,
         )
         .expect("step")
@@ -2183,6 +2237,7 @@ mod tests {
             open,
             ledger,
             wants_entries,
+            true,
             call_side,
         )
         .expect("step")
@@ -2595,6 +2650,7 @@ mod tests {
             &[],
             GridLedger::default(),
             true,
+            true,
             BookSide::Long,
         );
         assert!(err.is_err());
@@ -2617,6 +2673,7 @@ mod tests {
             &[],
             &[],
             GridLedger::default(),
+            true,
             true,
             BookSide::Short,
         );
@@ -2964,6 +3021,7 @@ mod tests {
             &[],
             &[],
             GridLedger::default(),
+            true,
             true,
             BookSide::Long,
         )
@@ -3452,7 +3510,12 @@ mod tests {
             carried: false,
         }];
         ledger.dead_lots = vec![2];
-        let update = drive(&params, ledger, 10_000, 99.0, 99.1, 0.0, &[], &[], false);
+        // One zero reading is not enough: a stale snapshot at zero must not
+        // wipe lots and their take-profits. The drop needs two in a row.
+        let first = drive(&params, ledger, 10_000, 99.0, 99.1, 0.0, &[], &[], false);
+        assert_eq!(first.ledger.lots.len(), 2, "one stale zero must not drop lots");
+        assert_eq!(first.ledger.phase, GridPhase::Closing);
+        let update = drive(&params, first.ledger, 20_000, 99.0, 99.1, 0.0, &[], &[], false);
         assert!(
             update.closes.is_empty(),
             "no close order for a position the venue does not hold"
@@ -3545,5 +3608,161 @@ mod tests {
             "a dead lot must not keep sending orders"
         );
         assert_eq!(quiet.ledger.dead_lots, vec![1], "the report must persist");
+    }
+
+    #[test]
+    fn dead_lot_does_not_block_other_lots_take_profit() {
+        // A dead lot must not consume a take-profit slot: with
+        // `max_active_tp = 1` it would otherwise block every later lot's
+        // take-profit for as long as it stays open.
+        let mut params = long_params();
+        params.tp_cooldown_seconds = 0.0;
+        let mut ledger = GridLedger::default();
+        ledger.anchor = 100.0;
+        ledger.spacing = 1.0;
+        ledger.generation = 1;
+        ledger.started_ms = 0;
+        ledger.equity_snapshot = 1_000.0;
+        ledger.lots = vec![
+            GridLot {
+                id: 1,
+                qty: 1.0,
+                entry_price: 99.0,
+                tp_price: 100.0,
+                generation: 1,
+                level: 1,
+                book_side: BookSide::Long,
+            },
+            GridLot {
+                id: 2,
+                qty: 1.0,
+                entry_price: 98.0,
+                tp_price: 99.0,
+                generation: 1,
+                level: 2,
+                book_side: BookSide::Long,
+            },
+        ];
+        ledger.dead_lots = vec![1];
+        let update = drive(&params, ledger, 20_000, 99.5, 99.6, 2.0, &[], &[], false);
+        assert!(
+            update
+                .closes
+                .iter()
+                .any(|order| (order.price - 99.0).abs() < 1e-9 && (order.qty + 1.0).abs() < 1e-9),
+            "the live lot behind the dead one must still get its take-profit, got {:?}",
+            update.closes
+        );
+        assert!(
+            update
+                .closes
+                .iter()
+                .all(|order| (order.price - 100.0).abs() > 1e-9),
+            "no take-profit order may be sent for the dead lot"
+        );
+    }
+
+    #[test]
+    fn take_profit_rejection_strikes_accumulate_on_fast_cycles() {
+        // At live cycle rates (seconds, inside the 10s snapshot grace) a
+        // rejected take-profit must still accumulate strikes. Clearing the
+        // streak on mere grace-window presence of the intent would reset it
+        // every cycle and the lot would never be parked.
+        let mut params = long_params();
+        params.tp_cooldown_seconds = 0.0;
+        let mut ledger = GridLedger::default();
+        ledger.anchor = 100.0;
+        ledger.spacing = 1.0;
+        ledger.generation = 1;
+        ledger.started_ms = 0;
+        ledger.equity_snapshot = 1_000.0;
+        ledger.lots = vec![GridLot {
+            id: 1,
+            qty: 1.0,
+            entry_price: 99.0,
+            tp_price: 100.0,
+            generation: 1,
+            level: 1,
+            book_side: BookSide::Long,
+        }];
+        ledger.intents = vec![GridIntent {
+            kind: IntentKind::Tp,
+            level: 1,
+            lot_id: 1,
+            price: 100.0,
+            qty: 1.0,
+            filled_qty: 0.0,
+            fill_notional: 0.0,
+            placed_ms: 0,
+            generation: 1,
+            spacing: 1.0,
+            cancel_requested: false,
+            seen: true,
+            book_side: BookSide::Long,
+            carried: false,
+        }];
+        ledger.tp_placed_once = true;
+        ledger.last_tp_ms = 0;
+        for tick in 1..=60u64 {
+            let update = drive(
+                &params,
+                ledger,
+                tick * 1_000,
+                99.5,
+                99.6,
+                1.0,
+                &[],
+                &[],
+                false,
+            );
+            ledger = update.ledger;
+        }
+        assert_eq!(ledger.tp_reject_strikes, vec![(1, TP_REJECT_LIMIT)]);
+        assert_eq!(ledger.dead_lots, vec![1]);
+        assert!(ledger.intents.iter().all(|intent| intent.kind != IntentKind::Tp));
+    }
+
+    #[test]
+    fn flat_position_emits_no_take_profit_orders_when_closes_not_wanted() {
+        // A phantom lot with no real position must halt cleanly, not emit a
+        // take-profit the venue validator rejects as closing a flat account.
+        let params = long_params();
+        let mut ledger = GridLedger::default();
+        ledger.anchor = 100.0;
+        ledger.spacing = 1.0;
+        ledger.generation = 1;
+        ledger.started_ms = 0;
+        ledger.equity_snapshot = 10_000.0;
+        ledger.lots = vec![GridLot {
+            id: 1,
+            qty: 1.0,
+            entry_price: 99.0,
+            tp_price: 100.0,
+            generation: 1,
+            level: 1,
+            book_side: BookSide::Long,
+        }];
+        let update = step(
+            &params,
+            &exchange(),
+            &book(100.0, 100.2),
+            10_000.0,
+            0.0,
+            0.0,
+            20_000,
+            &[],
+            &[],
+            ledger,
+            true,
+            false,
+            BookSide::Long,
+        )
+        .expect("step");
+        assert!(
+            update.closes.is_empty(),
+            "no close orders may be emitted when closes are not wanted, got {:?}",
+            update.closes
+        );
+        assert_eq!(update.ledger.phase, GridPhase::Halted);
     }
 }
