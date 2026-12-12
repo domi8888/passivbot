@@ -627,6 +627,12 @@ pub struct Backtest<'a> {
     debug_writer: Option<DebugOrderWriter>,
     debug_balance_writer: Option<DebugBalanceWriter>,
     orchestrator_input_cache: Option<orchestrator::OrchestratorInput>,
+    grid_ledger_long: Vec<Option<crate::strategies::universal_grid::GridLedger>>,
+    grid_ledger_short: Vec<Option<crate::strategies::universal_grid::GridLedger>>,
+    grid_fills_long: Vec<Vec<crate::strategies::universal_grid::GridFill>>,
+    grid_fills_short: Vec<Vec<crate::strategies::universal_grid::GridFill>>,
+    grid_open_long: Vec<Vec<crate::strategies::universal_grid::GridOpenOrder>>,
+    grid_open_short: Vec<Vec<crate::strategies::universal_grid::GridOpenOrder>>,
     orchestrator_workspace: orchestrator::OrchestratorWorkspace,
     orch_profile: Option<OrchProfile>,
     max_tradable_coins_seen: EffectiveNPositions,
@@ -1474,6 +1480,9 @@ impl<'a> Backtest<'a> {
                         strategy_params: None,
                         parsed_strategy_params: Some(self.strategy_params[idx].long),
                         runtime_budget: Some(self.runtime_budget[idx].long.clone()),
+                        grid_ledger: None,
+                        grid_fills: Vec::new(),
+                        grid_open_orders: Vec::new(),
                     },
                     short: orchestrator::SymbolSideInput {
                         mode: mode_short,
@@ -1486,6 +1495,9 @@ impl<'a> Backtest<'a> {
                         strategy_params: None,
                         parsed_strategy_params: Some(self.strategy_params[idx].short),
                         runtime_budget: Some(self.runtime_budget[idx].short.clone()),
+                        grid_ledger: None,
+                        grid_fills: Vec::new(),
+                        grid_open_orders: Vec::new(),
                     },
                 }
             })
@@ -1606,6 +1618,14 @@ impl<'a> Backtest<'a> {
             let pos_short = self.positions.short[idx];
             sym.long.position = pos_long;
             sym.short.position = pos_short;
+            if self.strategy_kind == crate::strategies::StrategyKind::UniversalGrid {
+                sym.long.grid_ledger = self.grid_ledger_long[idx].clone();
+                sym.short.grid_ledger = self.grid_ledger_short[idx].clone();
+                sym.long.grid_fills = std::mem::take(&mut self.grid_fills_long[idx]);
+                sym.short.grid_fills = std::mem::take(&mut self.grid_fills_short[idx]);
+                sym.long.grid_open_orders = std::mem::take(&mut self.grid_open_long[idx]);
+                sym.short.grid_open_orders = std::mem::take(&mut self.grid_open_short[idx]);
+            }
 
             sym.long.trailing = self.trailing_prices.long[idx].clone();
             sym.short.trailing = self.trailing_prices.short[idx].clone();
@@ -2202,6 +2222,12 @@ impl<'a> Backtest<'a> {
                 None
             },
             orchestrator_input_cache: None,
+            grid_ledger_long: vec![None; n_coins],
+            grid_ledger_short: vec![None; n_coins],
+            grid_fills_long: vec![Vec::new(); n_coins],
+            grid_fills_short: vec![Vec::new(); n_coins],
+            grid_open_long: vec![Vec::new(); n_coins],
+            grid_open_short: vec![Vec::new(); n_coins],
             orchestrator_workspace: orchestrator::OrchestratorWorkspace::default(),
             orch_profile: std::env::var(ORCH_PROFILE_ENV)
                 .ok()
@@ -3009,6 +3035,7 @@ impl<'a> Backtest<'a> {
                         if self.positions.long[idx].size != 0.0 {
                             self.did_fill_long[idx] = true;
                             self.process_close_fill_long(k, idx, &order, exec)?;
+                            self.note_grid_fill(k, idx, &order, exec.price, false, true);
                         }
                     }
                 }
@@ -3032,6 +3059,7 @@ impl<'a> Backtest<'a> {
                         self.last_increase_fill_timestamp_long[idx] =
                             Some(self.first_timestamp_ms + (k as u64) * self.interval_ms);
                         self.process_entry_fill_long(k, idx, &order, exec);
+                        self.note_grid_fill(k, idx, &order, exec.price, true, true);
                     }
                 }
             }
@@ -3054,6 +3082,7 @@ impl<'a> Backtest<'a> {
                         if self.positions.short[idx].size != 0.0 {
                             self.did_fill_short[idx] = true;
                             self.process_close_fill_short(k, idx, &order, exec)?;
+                            self.note_grid_fill(k, idx, &order, exec.price, false, false);
                         }
                     }
                 }
@@ -3077,11 +3106,77 @@ impl<'a> Backtest<'a> {
                         self.last_increase_fill_timestamp_short[idx] =
                             Some(self.first_timestamp_ms + (k as u64) * self.interval_ms);
                         self.process_entry_fill_short(k, idx, &order, exec);
+                        self.note_grid_fill(k, idx, &order, exec.price, true, false);
                     }
                 }
             }
         }
         Ok(())
+    }
+
+    fn note_grid_fill(
+        &mut self,
+        k: usize,
+        idx: usize,
+        order: &Order,
+        price: f64,
+        is_entry: bool,
+        is_long: bool,
+    ) {
+        if self.strategy_kind != crate::strategies::StrategyKind::UniversalGrid {
+            return;
+        }
+        let fill = crate::strategies::universal_grid::GridFill {
+            trade_id: format!(
+                "{k}:{idx}:{}:{:.8}:{is_entry}",
+                if is_long { "long" } else { "short" },
+                price
+            ),
+            timestamp_ms: self.first_timestamp_ms + (k as u64) * self.interval_ms,
+            price,
+            qty: order.qty.abs(),
+            is_entry,
+        };
+        if is_long {
+            self.grid_fills_long[idx].push(fill);
+        } else {
+            self.grid_fills_short[idx].push(fill);
+        }
+    }
+
+    fn capture_grid_open_orders(&mut self) {
+        if self.strategy_kind != crate::strategies::StrategyKind::UniversalGrid {
+            return;
+        }
+        for idx in 0..self.n_coins {
+            self.grid_open_long[idx] = self.grid_open_side(&self.open_orders.long[idx], &self.grid_fills_long[idx]);
+            self.grid_open_short[idx] =
+                self.grid_open_side(&self.open_orders.short[idx], &self.grid_fills_short[idx]);
+        }
+    }
+
+    fn grid_open_side(
+        &self,
+        bundle: &OpenOrderBundle,
+        fills: &[crate::strategies::universal_grid::GridFill],
+    ) -> Vec<crate::strategies::universal_grid::GridOpenOrder> {
+        let mut open = Vec::new();
+        for (is_entry, orders) in [(true, &bundle.entries), (false, &bundle.closes)] {
+            for order in orders {
+                let filled = fills.iter().any(|fill| {
+                    fill.is_entry == is_entry && (fill.price - order.order.price).abs() <= 1e-6
+                });
+                if filled {
+                    continue;
+                }
+                open.push(crate::strategies::universal_grid::GridOpenOrder {
+                    price: order.order.price,
+                    qty: order.order.qty.abs(),
+                    is_entry,
+                });
+            }
+        }
+        open
     }
 
     /// Consume an exact fill boundary before another fill can reopen its scope.
@@ -3752,6 +3847,7 @@ impl<'a> Backtest<'a> {
 
         let t0 = Instant::now();
         let forager_hysteresis = self.forager_hysteresis_state_from_open_orders();
+        self.capture_grid_open_orders();
         self.open_orders.clear_all();
         if let Some(p) = self.orch_profile.as_mut() {
             OrchProfile::add_ns(&mut p.clear_orders_ns, t0.elapsed());
@@ -3810,6 +3906,18 @@ impl<'a> Backtest<'a> {
                 res.orders.extend(self.hsl_protective_orders(k)?);
             }
             let compute_elapsed = t1.elapsed();
+            if self.strategy_kind == crate::strategies::StrategyKind::UniversalGrid {
+                for side in &res.grid_sides {
+                    match side.pside {
+                        orchestrator::PositionSide::Long => {
+                            self.grid_ledger_long[side.symbol_idx] = Some(side.ledger.clone());
+                        }
+                        orchestrator::PositionSide::Short => {
+                            self.grid_ledger_short[side.symbol_idx] = Some(side.ledger.clone());
+                        }
+                    }
+                }
+            }
             self.orchestrator_input_cache = Some(input);
             (res, input_update_elapsed, compute_elapsed)
         };

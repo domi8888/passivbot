@@ -1,0 +1,91 @@
+{
+  "config_version": "8.6.0",
+  "live": {
+    "strategy_kind": "universal_grid",
+    "approved_coins": {"long": ["BTC"], "short": []},
+    "hedge_mode": true,
+    "market_orders_allowed": false,
+    "time_in_force": "good_till_cancelled",
+    "filter_by_min_effective_cost": false,
+    "max_realized_loss_pct": 1,
+    "universal_grid_state_path": "/absolute/path/to/instance/universal_grid_state.json"
+  },
+  "bot": {
+    "long": {
+      "hsl": {"enabled": false},
+      "unstuck": {"enabled": false},
+      "entry_cooldown": {"base_duration_minutes": 0},
+      "risk": {"total_exposure_enforcer_enabled": false},
+      "strategy": {
+        "universal_grid": {
+          "direction_mode": "long",
+          "levels_down": 10,
+          "levels_up": 0,
+          "anchor_mode": "auto_mid",
+          "manual_anchor_price": 0,
+          "spacing_type": "fixed_price",
+          "spacing_value": 100,
+          "qty_rule": "fixed_quantity",
+          "qty_value": 0.001,
+          "qty_multiplier": 1,
+          "tp_grids": 1,
+          "max_active_tp": 1,
+          "tp_cooldown_seconds": 60,
+          "max_active_entries": 3,
+          "cooldown_seconds": 300,
+          "reject_backoff_seconds": 1,
+          "move_mode": "fixed",
+          "move_trigger_grids": 0,
+          "max_position_qty": 0,
+          "max_notional": 0,
+          "stop_type": "none",
+          "stop_loss_down_value": 0,
+          "stop_loss_up_value": 0,
+          "take_profit_pct": 0,
+          "stop_loss_pct": 0,
+          "timeout_seconds": 0,
+          "carried_mode": "none",
+          "fee_rate": 0
+        }
+      }
+    },
+    "short": {
+      "hsl": {"enabled": false},
+      "unstuck": {"enabled": false},
+      "entry_cooldown": {"base_duration_minutes": 0},
+      "risk": {"total_exposure_enforcer_enabled": false},
+      "strategy": {
+        "universal_grid": {
+          "direction_mode": "long",
+          "levels_down": 10,
+          "levels_up": 0,
+          "anchor_mode": "auto_mid",
+          "manual_anchor_price": 0,
+          "spacing_type": "fixed_price",
+          "spacing_value": 100,
+          "qty_rule": "fixed_quantity",
+          "qty_value": 0.001,
+          "qty_multiplier": 1,
+          "tp_grids": 1,
+          "max_active_tp": 1,
+          "tp_cooldown_seconds": 60,
+          "max_active_entries": 3,
+          "cooldown_seconds": 300,
+          "reject_backoff_seconds": 1,
+          "move_mode": "fixed",
+          "move_trigger_grids": 0,
+          "max_position_qty": 0,
+          "max_notional": 0,
+          "stop_type": "none",
+          "stop_loss_down_value": 0,
+          "stop_loss_up_value": 0,
+          "take_profit_pct": 0,
+          "stop_loss_pct": 0,
+          "timeout_seconds": 0,
+          "carried_mode": "none",
+          "fee_rate": 0
+        }
+      }
+    }
+  }
+}

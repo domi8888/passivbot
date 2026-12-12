@@ -3805,6 +3805,8 @@ async def main():
 
     require_runtime_support(config, supported_modes=("coin", "pside", "unified"))
     config = parse_overrides(config, verbose=False)
+    if normalize_strategy_kind(config.get("live", {}).get("strategy_kind")) == "universal_grid":
+        raise ValueError("universal_grid is not supported by the optimizer")
     validate_optimizer_overrides(config.get("optimize", {}).get("enable_overrides", []))
     if "couple_unstuck_ema_spans" in (
         config.get("optimize", {}).get("enable_overrides") or []

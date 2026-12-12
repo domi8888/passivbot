@@ -401,6 +401,10 @@ mod tests {
                 tradable: true,
             }),
             peek: None,
+            now_ms: 0,
+            grid_ledger: None,
+            grid_fills: &[],
+            grid_open_orders: &[],
         }
     }
 

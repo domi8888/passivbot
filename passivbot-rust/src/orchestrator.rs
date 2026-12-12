@@ -291,6 +291,17 @@ mod core {
     pub struct OrchestratorOutput {
         pub orders: Vec<ExecutableOrder>,
         pub diagnostics: OrchestratorDiagnostics,
+        #[serde(default)]
+        pub grid_sides: Vec<UniversalGridSideOutput>,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct UniversalGridSideOutput {
+        pub symbol_idx: usize,
+        pub pside: PositionSide,
+        pub next_wakeup_ms: Option<u64>,
+        pub ledger: crate::strategies::universal_grid::GridLedger,
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -410,6 +421,12 @@ mod core {
         pub bot_params: BotParams,
         #[serde(default)]
         pub strategy_params: Option<Value>,
+        #[serde(default)]
+        pub grid_ledger: Option<crate::strategies::universal_grid::GridLedger>,
+        #[serde(default)]
+        pub grid_fills: Vec<crate::strategies::universal_grid::GridFill>,
+        #[serde(default)]
+        pub grid_open_orders: Vec<crate::strategies::universal_grid::GridOpenOrder>,
         #[serde(skip)]
         pub parsed_strategy_params: Option<crate::strategies::StrategyParams>,
         #[serde(default)]
@@ -612,6 +629,7 @@ mod core {
                 | ClosePanicLong
                 | CloseAutoReduceWelLong
                 | CloseEmaAnchorLong
+                | CloseUniversalGridLong
                 | CloseGridShort
                 | CloseTrailingShort
                 | CloseUnstuckShort
@@ -619,6 +637,7 @@ mod core {
                 | ClosePanicShort
                 | CloseAutoReduceWelShort
                 | CloseEmaAnchorShort
+                | CloseUniversalGridShort
         )
     }
 
@@ -2703,6 +2722,7 @@ mod core {
             }
             StrategyParams::EmaAnchor(_) => wants_entries || wants_closes,
             StrategyParams::TrailingGridV7(_) => wants_entries,
+            StrategyParams::UniversalGrid(_) => false,
         }
     }
 
@@ -2926,7 +2946,7 @@ mod core {
         runtime_budget: RuntimeBudgetState,
         wants_entries: bool,
         wants_closes: bool,
-    ) -> Result<(Vec<IdealOrder>, Vec<IdealOrder>), OrchestratorError> {
+    ) -> Result<(Vec<IdealOrder>, Vec<IdealOrder>, Option<crate::strategies::universal_grid::GridUpdate>), OrchestratorError> {
         let (strategy_side, side) = match pside {
             PositionSide::Long => (StrategySide::Long, &symbol.long),
             PositionSide::Short => (StrategySide::Short, &symbol.short),
@@ -2986,10 +3006,14 @@ mod core {
             volatility_ema_1m,
             volatility_ema_1h,
         };
-        let cooldown_minutes = if wants_entries {
-            effective_cooldown(symbol, pside, input.balance, runtime_budget)?
-        } else {
+        let is_universal_grid = matches!(
+            input.global.strategy_kind,
+            crate::strategies::StrategyKind::UniversalGrid
+        );
+        let cooldown_minutes = if is_universal_grid || !wants_entries {
             0.0
+        } else {
+            effective_cooldown(symbol, pside, input.balance, runtime_budget)?
         };
         let generated = generate_strategy_orders(
             strategy_kind_for_symbol_side(&input.global),
@@ -3022,21 +3046,27 @@ mod core {
                         }
                     },
                 }),
+                now_ms: input.timestamp_ms,
+                grid_ledger: side.grid_ledger.as_ref(),
+                grid_fills: side.grid_fills.as_slice(),
+                grid_open_orders: side.grid_open_orders.as_slice(),
             },
         );
         let mut entries = Vec::new();
         append_strategy_orders_as_ideal(&mut entries, generated.entries, symbol.symbol_idx, pside);
-        apply_add_order_gates(
-            &mut entries,
-            pside,
-            input.timestamp_ms,
-            side.last_increase_fill_timestamp_ms,
-            cooldown_minutes,
-            strategy_requires_sequential_entry_staging(&strategy_params),
-        );
+        if !is_universal_grid {
+            apply_add_order_gates(
+                &mut entries,
+                pside,
+                input.timestamp_ms,
+                side.last_increase_fill_timestamp_ms,
+                cooldown_minutes,
+                strategy_requires_sequential_entry_staging(&strategy_params),
+            );
+        }
         let mut closes = Vec::new();
         append_strategy_orders_as_ideal(&mut closes, generated.closes, symbol.symbol_idx, pside);
-        Ok((entries, closes))
+        Ok((entries, closes, generated.grid_update))
     }
 
     fn generate_available_strategy_ideal_orders(
@@ -3048,12 +3078,14 @@ mod core {
         wants_entries: bool,
         wants_closes: bool,
         diagnostics: &mut OrchestratorDiagnostics,
-    ) -> Result<(Vec<IdealOrder>, Vec<IdealOrder>, bool), OrchestratorError> {
+    ) -> Result<(Vec<IdealOrder>, Vec<IdealOrder>, bool, Option<crate::strategies::universal_grid::GridUpdate>), OrchestratorError> {
         let side = symbol_side_input(symbol, pside);
         let rms_warming = crate::entry_cooldown::uses_adverse_rms(&side.bot_params)
             && (symbol.unilateralness_warmup_spans.contains(&side.bot_params.unilateralness_ema_span_1m)
                 || symbol.unilateralness_unavailable.current.contains(&side.bot_params.unilateralness_ema_span_1m));
-        let requests = if (symbol.allow_missing_strategy_inputs || !side.trailing_available || rms_warming)
+        let requests = if input.global.strategy_kind == crate::strategies::StrategyKind::UniversalGrid {
+            [(wants_entries, wants_closes), (false, false)]
+        } else if (symbol.allow_missing_strategy_inputs || !side.trailing_available || rms_warming)
             && wants_entries
             && wants_closes
         {
@@ -3064,6 +3096,7 @@ mod core {
         let mut entries = Vec::new();
         let mut closes = Vec::new();
         let mut close_inputs_unavailable = false;
+        let mut grid_update = None;
         for (request_entries, request_closes) in requests {
             if !request_entries && !request_closes {
                 continue;
@@ -3077,9 +3110,12 @@ mod core {
                 request_entries,
                 request_closes,
             ) {
-                Ok((generated_entries, generated_closes)) => {
+                Ok((generated_entries, generated_closes, update)) => {
                     entries.extend(generated_entries);
                     closes.extend(generated_closes);
+                    if update.is_some() {
+                        grid_update = update;
+                    }
                 }
                 Err(err) => {
                     handle_strategy_input_error(
@@ -3093,7 +3129,7 @@ mod core {
                 }
             }
         }
-        Ok((entries, closes, close_inputs_unavailable))
+        Ok((entries, closes, close_inputs_unavailable, grid_update))
     }
 
     #[derive(Clone)]
@@ -3460,6 +3496,26 @@ mod core {
         workspace: &mut OrchestratorWorkspace,
     ) -> Result<OrchestratorOutput, OrchestratorError> {
         validate_account_risk_inputs(input)?;
+        if input.global.strategy_kind == StrategyKind::UniversalGrid {
+            if !input.global.hedge_mode {
+                return Err(OrchestratorError::InvalidStrategyParams {
+                    symbol_idx: 0,
+                    details: "universal_grid requires hedge_mode".to_string(),
+                });
+            }
+            if input.global.market_orders_allowed {
+                return Err(OrchestratorError::InvalidStrategyParams {
+                    symbol_idx: 0,
+                    details: "universal_grid requires market_orders_allowed = false".to_string(),
+                });
+            }
+            if input.symbols.len() != 1 {
+                return Err(OrchestratorError::InvalidStrategyParams {
+                    symbol_idx: 0,
+                    details: "universal_grid v1 trades one symbol".to_string(),
+                });
+            }
+        }
         let mut diagnostics = OrchestratorDiagnostics::default();
 
         // Validate invariants:
@@ -3913,6 +3969,7 @@ mod core {
         }
         let per_long = &mut workspace.per_long;
         let per_short = &mut workspace.per_short;
+        let mut grid_sides: Vec<UniversalGridSideOutput> = Vec::new();
 
         for s in &input.symbols {
             // LONG
@@ -3977,7 +4034,7 @@ mod core {
                     let wants_entries = should_generate_entries(mode, has_pos, allow_initial);
                     let wants_closes = should_generate_closes(mode, has_pos);
                     if wants_entries || wants_closes {
-                        let (generated_entries, generated_closes, close_inputs_unavailable) =
+                        let (generated_entries, generated_closes, close_inputs_unavailable, grid_update) =
                             generate_available_strategy_ideal_orders(
                                 input,
                                 s,
@@ -3989,9 +4046,19 @@ mod core {
                                 &mut diagnostics,
                             )?;
                         (entries, closes) = (generated_entries, generated_closes);
-                        entries.retain(|o| {
-                            entry_order_price_allows(&s.long.bot_params, o.price)
-                        });
+                        if let Some(update) = grid_update {
+                            grid_sides.push(UniversalGridSideOutput {
+                                symbol_idx: s.symbol_idx,
+                                pside: PositionSide::Long,
+                                next_wakeup_ms: update.next_wakeup_ms,
+                                ledger: update.ledger,
+                            });
+                        }
+                        if input.global.strategy_kind != crate::strategies::StrategyKind::UniversalGrid {
+                            entries.retain(|o| {
+                                entry_order_price_allows(&s.long.bot_params, o.price)
+                            });
+                        }
                         if close_inputs_unavailable {
                             if let Some(order) = calc_independent_wel_ideal_order(
                                 input,
@@ -4076,7 +4143,7 @@ mod core {
                     let wants_entries = should_generate_entries(mode, has_pos, allow_initial);
                     let wants_closes = should_generate_closes(mode, has_pos);
                     if wants_entries || wants_closes {
-                        let (generated_entries, generated_closes, close_inputs_unavailable) =
+                        let (generated_entries, generated_closes, close_inputs_unavailable, grid_update) =
                             generate_available_strategy_ideal_orders(
                                 input,
                                 s,
@@ -4088,9 +4155,19 @@ mod core {
                                 &mut diagnostics,
                             )?;
                         (entries, closes) = (generated_entries, generated_closes);
-                        entries.retain(|o| {
-                            entry_order_price_allows(&s.short.bot_params, o.price)
-                        });
+                        if let Some(update) = grid_update {
+                            grid_sides.push(UniversalGridSideOutput {
+                                symbol_idx: s.symbol_idx,
+                                pside: PositionSide::Short,
+                                next_wakeup_ms: update.next_wakeup_ms,
+                                ledger: update.ledger,
+                            });
+                        }
+                        if input.global.strategy_kind != crate::strategies::StrategyKind::UniversalGrid {
+                            entries.retain(|o| {
+                                entry_order_price_allows(&s.short.bot_params, o.price)
+                            });
+                        }
                         if close_inputs_unavailable {
                             if let Some(order) = calc_independent_wel_ideal_order(
                                 input,
@@ -4810,6 +4887,7 @@ mod core {
         Ok(OrchestratorOutput {
             orders,
             diagnostics,
+            grid_sides,
         })
     }
 
@@ -4908,6 +4986,9 @@ mod core {
                     parsed_strategy_params: None,
                     last_increase_fill_timestamp_ms: None,
                     runtime_budget: None,
+                    grid_ledger: None,
+                    grid_fills: Vec::new(),
+                    grid_open_orders: Vec::new(),
                 },
                 short: SymbolSideInput {
                     mode: None,
@@ -4919,6 +5000,9 @@ mod core {
                     parsed_strategy_params: None,
                     last_increase_fill_timestamp_ms: None,
                     runtime_budget: None,
+                    grid_ledger: None,
+                    grid_fills: Vec::new(),
+                    grid_open_orders: Vec::new(),
                 },
             }
         }

@@ -1038,8 +1038,14 @@ class Owner:
                         "[trailing] status presentation failed | error_type=%s",
                         type(exc).__name__,
                     )
+                delay = max(0.05, float(bot.live_value("execution_delay_seconds")))
+                wakeup_ms = getattr(bot, "_universal_grid_wakeup_ms", None)
+                if isinstance(wakeup_ms, int):
+                    remaining = (wakeup_ms - int(utc_ms())) / 1000.0
+                    if remaining > 0.0:
+                        delay = min(delay, max(0.05, remaining))
                 await bot._sleep_unless_shutdown(
-                    max(0.05, float(bot.live_value("execution_delay_seconds"))),
+                    delay,
                     stage="hsl_execution_delay",
                 )
         finally:

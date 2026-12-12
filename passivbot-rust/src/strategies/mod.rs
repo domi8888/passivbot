@@ -3,6 +3,7 @@ pub mod registry;
 pub mod spec;
 pub mod trailing_grid_v7;
 pub mod trailing_martingale;
+pub mod universal_grid;
 
 use crate::types::{
     BotParams, ExchangeParams, Order, Position, RuntimeBudgetState, StateParams,
@@ -19,6 +20,7 @@ pub enum StrategyKind {
     TrailingMartingale,
     EmaAnchor,
     TrailingGridV7,
+    UniversalGrid,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -175,6 +177,7 @@ pub enum StrategyParams {
     TrailingMartingale(TrailingMartingaleParams),
     EmaAnchor(EmaAnchorParams),
     TrailingGridV7(TrailingGridV7Params),
+    UniversalGrid(universal_grid::UniversalGridParams),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -201,6 +204,7 @@ pub struct NextStepHint {
 pub struct GeneratedOrders {
     pub entries: Vec<Order>,
     pub closes: Vec<Order>,
+    pub grid_update: Option<universal_grid::GridUpdate>,
 }
 
 pub struct StrategyRequest<'a> {
@@ -215,6 +219,10 @@ pub struct StrategyRequest<'a> {
     pub trailing: &'a TrailingPriceBundle,
     pub next_candle: Option<NextStepHint>,
     pub peek: Option<PeekBehavior>,
+    pub now_ms: u64,
+    pub grid_ledger: Option<&'a universal_grid::GridLedger>,
+    pub grid_fills: &'a [universal_grid::GridFill],
+    pub grid_open_orders: &'a [universal_grid::GridOpenOrder],
 }
 
 pub fn parse_strategy_params(
@@ -252,6 +260,15 @@ pub fn parse_strategy_params(
                 .map(StrategyParams::TrailingGridV7)
                 .map_err(|err| format!("failed to parse trailing_grid_v7 strategy params: {err}"))
         }
+        StrategyKind::UniversalGrid => {
+            let value = raw.ok_or_else(|| {
+                "universal_grid requires per-side strategy_params in orchestrator input".to_string()
+            })?;
+            let params = serde_json::from_value::<universal_grid::UniversalGridParams>(value.clone())
+                .map_err(|err| format!("failed to parse universal_grid strategy params: {err}"))?;
+            universal_grid::validate_arithmetic(&params)?;
+            Ok(StrategyParams::UniversalGrid(params))
+        }
     }
 }
 
@@ -260,6 +277,7 @@ pub fn strategy_ema_spans(params: &StrategyParams) -> (f64, f64) {
         StrategyParams::TrailingMartingale(params) => (params.entry.ema_span_0, params.entry.ema_span_1),
         StrategyParams::EmaAnchor(params) => (params.ema_span_0, params.ema_span_1),
         StrategyParams::TrailingGridV7(params) => (params.ema_span_0, params.ema_span_1),
+        StrategyParams::UniversalGrid(_) => (1.0, 1.0),
     }
 }
 
@@ -268,6 +286,7 @@ pub fn strategy_entry_volatility_span_hours(params: &StrategyParams) -> Option<f
         StrategyParams::TrailingMartingale(params) => Some(params.volatility_ema_span_1h),
         StrategyParams::EmaAnchor(params) => Some(params.offset_volatility_ema_span_1h),
         StrategyParams::TrailingGridV7(params) => Some(params.entry.volatility_ema_span_hours),
+        StrategyParams::UniversalGrid(_) => None,
     }
 }
 
@@ -276,6 +295,7 @@ pub fn strategy_offset_volatility_span_minutes(params: &StrategyParams) -> Optio
         StrategyParams::TrailingMartingale(params) => Some(params.volatility_ema_span_1m),
         StrategyParams::EmaAnchor(params) => Some(params.offset_volatility_ema_span_1m),
         StrategyParams::TrailingGridV7(_) => Some(0.0),
+        StrategyParams::UniversalGrid(_) => None,
     }
 }
 
@@ -284,6 +304,7 @@ pub fn strategy_initial_entry_offset(params: &StrategyParams) -> f64 {
         StrategyParams::TrailingMartingale(params) => params.entry.initial_ema_dist,
         StrategyParams::EmaAnchor(params) => params.offset,
         StrategyParams::TrailingGridV7(params) => params.entry.initial_ema_dist,
+        StrategyParams::UniversalGrid(_) => 0.0,
     }
 }
 
@@ -292,6 +313,8 @@ pub fn strategy_initial_qty_pct(params: &StrategyParams) -> f64 {
         StrategyParams::TrailingMartingale(params) => params.entry.initial_qty_pct,
         StrategyParams::EmaAnchor(params) => params.base_qty_pct,
         StrategyParams::TrailingGridV7(params) => params.entry.initial_qty_pct,
+        // Stand-in fraction so min-cost math stays finite. Live startup turns that filter off.
+        StrategyParams::UniversalGrid(_) => 0.01,
     }
 }
 
@@ -302,6 +325,7 @@ pub fn strategy_entry_retracement_enabled(params: &StrategyParams) -> bool {
         StrategyParams::TrailingGridV7(params) => {
             params.entry.trailing_grid_ratio != 0.0 && params.entry.trailing_retracement_pct > 0.0
         }
+        StrategyParams::UniversalGrid(_) => false,
     }
 }
 
@@ -310,7 +334,7 @@ pub fn strategy_requires_sequential_entry_staging(params: &StrategyParams) -> bo
         // The v7 generator emits only its deterministic grid leg and stops before it would stack
         // a retracement-dependent trailing order, so an outer throttle would discard valid v7
         // grid orders rather than protect trailing-state sequencing.
-        StrategyParams::TrailingGridV7(_) => false,
+        StrategyParams::TrailingGridV7(_) | StrategyParams::UniversalGrid(_) => false,
         _ => strategy_entry_retracement_enabled(params),
     }
 }
@@ -339,7 +363,7 @@ pub fn strategy_needs_log_range_1m_for_request(
                 && params.offset_volatility_1m_weight != 0.0
                 && params.offset_volatility_ema_span_1m > 0.0
         }
-        StrategyParams::TrailingGridV7(_) => false,
+        StrategyParams::TrailingGridV7(_) | StrategyParams::UniversalGrid(_) => false,
     }
 }
 
@@ -374,6 +398,7 @@ pub fn strategy_needs_log_range_1h_for_request(
                     || params.entry.trailing_retracement_volatility_weight != 0.0)
                 && params.entry.volatility_ema_span_hours > 0.0
         }
+        StrategyParams::UniversalGrid(_) => false,
     }
 }
 
@@ -394,8 +419,9 @@ pub fn strategy_needs_trailing_for_request(
         StrategyParams::EmaAnchor(_) => false,
         StrategyParams::TrailingGridV7(params) => {
             (wants_entries && params.entry.trailing_grid_ratio != 0.0)
-                || (wants_closes && params.close.trailing_grid_ratio != 0.0)
+                ||             (wants_closes && params.close.trailing_grid_ratio != 0.0)
         }
+        StrategyParams::UniversalGrid(_) => false,
     }
 }
 
@@ -408,6 +434,15 @@ pub fn generate_orders(
         StrategyKind::TrailingMartingale => trailing_martingale::generate_orders(side, request),
         StrategyKind::EmaAnchor => ema_anchor::generate_orders(side, request),
         StrategyKind::TrailingGridV7 => trailing_grid_v7::generate_orders(side, request),
+        StrategyKind::UniversalGrid => {
+            let mut generated = GeneratedOrders::default();
+            if let Some(update) = universal_grid::run_request(&request, side) {
+                generated.entries = update.entries.clone();
+                generated.closes = update.closes.clone();
+                generated.grid_update = Some(update);
+            }
+            generated
+        }
     }
 }
 

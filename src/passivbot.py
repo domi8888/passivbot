@@ -10546,6 +10546,8 @@ class Passivbot:
         strategy_cfg = self._strategy_params_to_rust_dict(pside, symbol)
         if strategy_kind == "ema_anchor":
             return float(strategy_cfg["base_qty_pct"])
+        if strategy_kind == "universal_grid":
+            return 0.01
         if strategy_kind in {"trailing_martingale", "trailing_grid_v7"}:
             entry_cfg = strategy_cfg.get("entry")
             if not isinstance(entry_cfg, dict) or "initial_qty_pct" not in entry_cfg:
@@ -18159,6 +18161,21 @@ class Passivbot:
             Passivbot._build_orchestrator_runtime_hints(self, symbol_to_idx)
         )
 
+        grid_state = None
+        grid_state_path = None
+        if strategy_kind == "universal_grid":
+            from universal_grid_state import (
+                fills_for_side,
+                ledger_for,
+                load_state,
+                open_orders_for_side,
+                seen_trade_ids,
+                validate_startup,
+            )
+
+            validate_startup(config if isinstance(config, dict) else {})
+            grid_state_path = (config.get("live") or {}).get("universal_grid_state_path")
+            grid_state = load_state(grid_state_path)
         for symbol in symbols:
             idx = symbol_to_idx[symbol]
             snap = market_snapshots.get(symbol)
@@ -18195,7 +18212,7 @@ class Passivbot:
                 trailing, trailing_available = _orchestrator_trailing_input(
                     self, symbol, pside
                 )
-                return {
+                payload = {
                     "mode": mode,
                     "position": {
                         "size": float(pos["size"]),
@@ -18213,6 +18230,20 @@ class Passivbot:
                         pside, symbol
                     ),
                 }
+                if grid_state is not None:
+                    payload["grid_ledger"] = ledger_for(grid_state, symbol, pside)
+                    seen = seen_trade_ids(grid_state, symbol)
+                    manager = getattr(self, "_pnls_manager", None)
+                    events = []
+                    if manager is not None and hasattr(manager, "get_events"):
+                        events = manager.get_events(symbol=symbol)
+                    payload["grid_fills"] = fills_for_side(
+                        events, symbol=symbol, pside=pside, seen=seen
+                    )
+                    payload["grid_open_orders"] = open_orders_for_side(
+                        self.open_orders.get(symbol, []), pside
+                    )
+                return payload
 
             # Build EMA bundle for this symbol.
             m1_close_pairs = [
@@ -18308,6 +18339,12 @@ class Passivbot:
             out, orders = reconciler.parse_and_validate_rust_orchestrator_output(
                 out_json, idx_to_symbol, input_dict
             )
+            if grid_state is not None and grid_state_path and len(symbols) == 1:
+                from universal_grid_state import save_state, store_ledgers
+
+                wakeup = store_ledgers(grid_state, symbols[0], out.get("grid_sides") or [])
+                save_state(grid_state_path, grid_state)
+                self._universal_grid_wakeup_ms = wakeup
             diagnostics = out["diagnostics"]
             self._order_churn_risk_active_pairs = (
                 reconciler.order_churn_risk_active_pairs_from_rust_output(

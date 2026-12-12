@@ -1162,6 +1162,13 @@ def _validate_rust_order_family_for_submitted_strategy(
     """Reject ordinary strategy families the submitted Rust strategy cannot emit."""
     if _rust_order_requires_risk_critical_priority(order_type):
         return
+    if strategy_kind == "universal_grid":
+        family = order_type.rsplit("_", 1)[0]
+        if family not in {"entry_universal_grid", "close_universal_grid"}:
+            raise FatalBotException(
+                f"{context} has order family inconsistent with submitted strategy"
+            )
+        return
     is_ema_anchor_order = order_type.rsplit("_", 1)[0] in {
         "entry_ema_anchor",
         "close_ema_anchor",
@@ -1198,7 +1205,11 @@ def _validate_rust_flat_entry_batch(
     order_types: list[str], strategy_kind: str, pside: str, context: str
 ) -> None:
     """Reject flat-side entry batches no submitted Rust strategy can emit."""
-    if strategy_kind == "ema_anchor":
+    if strategy_kind == "universal_grid":
+        valid = bool(order_types) and all(
+            order_type == f"entry_universal_grid_{pside}" for order_type in order_types
+        )
+    elif strategy_kind == "ema_anchor":
         valid = order_types == [f"entry_ema_anchor_{pside}"]
     else:
         initial_type = f"entry_initial_normal_{pside}"
@@ -1559,6 +1570,7 @@ def _submitted_rust_input_context(
         "trailing_martingale",
         "trailing_grid_v7",
         "ema_anchor",
+        "universal_grid",
     }:
         raise FatalBotException(
             "Rust orchestrator global input has invalid strategy_kind"

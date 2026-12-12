@@ -259,6 +259,10 @@ def sync_canonical_strategy_config(config: dict, *, tracker: Optional[object] = 
             )
 
         for kind, defaults_by_side in get_all_strategy_defaults()[pside].items():
+            # Keep the new grid defaults out of configs that are not running it,
+            # so rendering an existing instance does not change its file hash.
+            if kind == "universal_grid" and normalized_kind != "universal_grid":
+                continue
             current_strategy_side = strategy_store.get(kind)
             if current_strategy_side is None:
                 current_strategy_side = {}

@@ -700,6 +700,10 @@ pub enum OrderType {
     CloseEmaAnchorLong = 27,
     EntryEmaAnchorShort = 28,
     CloseEmaAnchorShort = 29,
+    EntryUniversalGridLong = 30,
+    CloseUniversalGridLong = 31,
+    EntryUniversalGridShort = 32,
+    CloseUniversalGridShort = 33,
 
     Empty = 65535,
 }
@@ -736,6 +740,8 @@ impl OrderType {
                 | ClosePanicLong
                 | EntryEmaAnchorLong
                 | CloseEmaAnchorLong
+                | EntryUniversalGridLong
+                | CloseUniversalGridLong
         )
     }
 
@@ -760,6 +766,8 @@ impl OrderType {
                 | EntryGridInflatedShort
                 | EntryEmaAnchorLong
                 | EntryEmaAnchorShort
+                | EntryUniversalGridLong
+                | EntryUniversalGridShort
         )
     }
 
@@ -782,6 +790,8 @@ impl OrderType {
                 | CloseAutoReduceWelShort
                 | CloseEmaAnchorLong
                 | CloseEmaAnchorShort
+                | CloseUniversalGridLong
+                | CloseUniversalGridShort
         )
     }
 }

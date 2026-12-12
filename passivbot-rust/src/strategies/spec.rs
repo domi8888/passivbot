@@ -617,6 +617,56 @@ pub fn trailing_grid_v7_spec() -> StrategySpec {
     build_nested_strategy_spec("trailing_grid_v7", TRAILING_GRID_V7_PARAM_SEEDS)
 }
 
+pub fn universal_grid_spec() -> StrategySpec {
+    let mut spec = build_nested_strategy_spec("universal_grid", UNIVERSAL_GRID_PARAM_SEEDS);
+    for side in ["long", "short"] {
+        for (name, default, allowed) in UNIVERSAL_GRID_FIXED {
+            spec.fixed_parameters.push(StrategyFixedParameterSpec {
+                side,
+                name,
+                config_path: vec!["strategy", side, name],
+                default,
+                allowed_values: allowed.to_vec(),
+            });
+        }
+    }
+    spec
+}
+
+const UNIVERSAL_GRID_FIXED: &[(&str, &str, &[&str])] = &[
+    ("direction_mode", "long", &["long", "short"]),
+    ("anchor_mode", "auto_mid", &["auto_mid", "manual"]),
+    ("spacing_type", "fixed_price", &["fixed_price", "fixed_pct"]),
+    ("qty_rule", "fixed_quantity", &["fixed_quantity", "fixed_notional", "equity_pct"]),
+    ("move_mode", "fixed", &["fixed", "follow", "reset"]),
+    ("stop_type", "none", &["none", "grids_from_anchor", "pct_from_anchor", "absolute_price"]),
+    ("carried_mode", "none", &["none", "ignore"]),
+];
+
+const UNIVERSAL_GRID_PARAM_SEEDS: &[NestedParamSeed] = &[
+    NestedParamSeed { name: "levels_down", path: &["levels_down"], long_default: 10.0, short_default: 10.0, long_bounds: &[1.0, 10.0, 40.0], short_bounds: &[1.0, 10.0, 40.0] },
+    NestedParamSeed { name: "levels_up", path: &["levels_up"], long_default: 0.0, short_default: 0.0, long_bounds: &[0.0, 0.0, 40.0], short_bounds: &[0.0, 0.0, 40.0] },
+    NestedParamSeed { name: "manual_anchor_price", path: &["manual_anchor_price"], long_default: 0.0, short_default: 0.0, long_bounds: &[0.0, 0.0, 1.0e9], short_bounds: &[0.0, 0.0, 1.0e9] },
+    NestedParamSeed { name: "spacing_value", path: &["spacing_value"], long_default: 1.0, short_default: 1.0, long_bounds: &[1e-6, 1.0, 1.0e6], short_bounds: &[1e-6, 1.0, 1.0e6] },
+    NestedParamSeed { name: "qty_value", path: &["qty_value"], long_default: 0.001, short_default: 0.001, long_bounds: &[1e-8, 0.001, 1.0e6], short_bounds: &[1e-8, 0.001, 1.0e6] },
+    NestedParamSeed { name: "qty_multiplier", path: &["qty_multiplier"], long_default: 1.0, short_default: 1.0, long_bounds: &[0.1, 1.0, 4.0], short_bounds: &[0.1, 1.0, 4.0] },
+    NestedParamSeed { name: "tp_grids", path: &["tp_grids"], long_default: 1.0, short_default: 1.0, long_bounds: &[1.0, 1.0, 20.0], short_bounds: &[1.0, 1.0, 20.0] },
+    NestedParamSeed { name: "max_active_tp", path: &["max_active_tp"], long_default: 1.0, short_default: 1.0, long_bounds: &[1.0, 1.0, 40.0], short_bounds: &[1.0, 1.0, 40.0] },
+    NestedParamSeed { name: "tp_cooldown_seconds", path: &["tp_cooldown_seconds"], long_default: 0.0, short_default: 0.0, long_bounds: &[0.0, 0.0, 86_400.0], short_bounds: &[0.0, 0.0, 86_400.0] },
+    NestedParamSeed { name: "max_active_entries", path: &["max_active_entries"], long_default: 0.0, short_default: 0.0, long_bounds: &[0.0, 0.0, 40.0], short_bounds: &[0.0, 0.0, 40.0] },
+    NestedParamSeed { name: "cooldown_seconds", path: &["cooldown_seconds"], long_default: 0.0, short_default: 0.0, long_bounds: &[0.0, 0.0, 86_400.0], short_bounds: &[0.0, 0.0, 86_400.0] },
+    NestedParamSeed { name: "reject_backoff_seconds", path: &["reject_backoff_seconds"], long_default: 1.0, short_default: 1.0, long_bounds: &[0.001, 1.0, 600.0], short_bounds: &[0.001, 1.0, 600.0] },
+    NestedParamSeed { name: "move_trigger_grids", path: &["move_trigger_grids"], long_default: 0.0, short_default: 0.0, long_bounds: &[0.0, 0.0, 40.0], short_bounds: &[0.0, 0.0, 40.0] },
+    NestedParamSeed { name: "max_position_qty", path: &["max_position_qty"], long_default: 0.0, short_default: 0.0, long_bounds: &[0.0, 0.0, 1.0e6], short_bounds: &[0.0, 0.0, 1.0e6] },
+    NestedParamSeed { name: "max_notional", path: &["max_notional"], long_default: 0.0, short_default: 0.0, long_bounds: &[0.0, 0.0, 1.0e12], short_bounds: &[0.0, 0.0, 1.0e12] },
+    NestedParamSeed { name: "stop_loss_down_value", path: &["stop_loss_down_value"], long_default: 0.0, short_default: 0.0, long_bounds: &[0.0, 0.0, 1.0e9], short_bounds: &[0.0, 0.0, 1.0e9] },
+    NestedParamSeed { name: "stop_loss_up_value", path: &["stop_loss_up_value"], long_default: 0.0, short_default: 0.0, long_bounds: &[0.0, 0.0, 1.0e9], short_bounds: &[0.0, 0.0, 1.0e9] },
+    NestedParamSeed { name: "take_profit_pct", path: &["take_profit_pct"], long_default: 0.0, short_default: 0.0, long_bounds: &[0.0, 0.0, 10.0], short_bounds: &[0.0, 0.0, 10.0] },
+    NestedParamSeed { name: "stop_loss_pct", path: &["stop_loss_pct"], long_default: 0.0, short_default: 0.0, long_bounds: &[0.0, 0.0, 1.0], short_bounds: &[0.0, 0.0, 1.0] },
+    NestedParamSeed { name: "timeout_seconds", path: &["timeout_seconds"], long_default: 0.0, short_default: 0.0, long_bounds: &[0.0, 0.0, 1.0e8], short_bounds: &[0.0, 0.0, 1.0e8] },
+    NestedParamSeed { name: "fee_rate", path: &["fee_rate"], long_default: 0.0, short_default: 0.0, long_bounds: &[0.0, 0.0, 0.01], short_bounds: &[0.0, 0.0, 0.01] },
+];
+
 pub fn ema_anchor_spec() -> StrategySpec {
     build_strategy_spec("ema_anchor", EMA_ANCHOR_PARAM_SEEDS, |_side, _name| {
         Vec::new()
