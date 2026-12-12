@@ -223,6 +223,9 @@ pub struct StrategyRequest<'a> {
     pub grid_ledger: Option<&'a universal_grid::GridLedger>,
     pub grid_fills: &'a [universal_grid::GridFill],
     pub grid_open_orders: &'a [universal_grid::GridOpenOrder],
+    pub other_position_qty: f64,
+    pub other_fills: &'a [universal_grid::GridFill],
+    pub other_open_orders: &'a [universal_grid::GridOpenOrder],
 }
 
 pub fn parse_strategy_params(

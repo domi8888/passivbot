@@ -14,6 +14,15 @@ const SEEN_TRADE_CAP: usize = 2_048;
 pub enum DirectionMode {
     Long,
     Short,
+    Neutral,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BookSide {
+    #[default]
+    Long,
+    Short,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +69,7 @@ pub enum StopType {
 pub enum CarriedMode {
     None,
     Ignore,
+    SingleTp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -92,6 +102,7 @@ pub struct UniversalGridParams {
     pub stop_loss_pct: f64,
     pub timeout_seconds: f64,
     pub carried_mode: CarriedMode,
+    pub carried_tp_price: f64,
     pub fee_rate: f64,
 }
 
@@ -120,6 +131,8 @@ pub struct GridLot {
     pub tp_price: f64,
     pub generation: u64,
     pub level: u32,
+    #[serde(default)]
+    pub book_side: BookSide,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -136,6 +149,10 @@ pub struct GridIntent {
     pub spacing: f64,
     pub cancel_requested: bool,
     pub seen: bool,
+    #[serde(default)]
+    pub book_side: BookSide,
+    #[serde(default)]
+    pub carried: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -158,6 +175,28 @@ pub struct GridLedger {
     pub intents: Vec<GridIntent>,
     pub seen_trade_ids: Vec<String>,
     pub retry_not_before: Vec<(u32, u64)>,
+    #[serde(default)]
+    pub short_last_entry_ms: u64,
+    #[serde(default)]
+    pub short_last_tp_ms: u64,
+    #[serde(default)]
+    pub short_tp_placed_once: bool,
+    #[serde(default = "default_burst")]
+    pub short_entry_burst: bool,
+    #[serde(default)]
+    pub short_retry_not_before: Vec<(u32, u64)>,
+    #[serde(default)]
+    pub carried_qty: f64,
+    #[serde(default)]
+    pub carried_side: BookSide,
+    #[serde(default)]
+    pub ignored_long_qty: f64,
+    #[serde(default)]
+    pub ignored_short_qty: f64,
+}
+
+fn default_burst() -> bool {
+    true
 }
 
 impl Default for GridLedger {
@@ -181,6 +220,15 @@ impl Default for GridLedger {
             intents: Vec::new(),
             seen_trade_ids: Vec::new(),
             retry_not_before: Vec::new(),
+            short_last_entry_ms: 0,
+            short_last_tp_ms: 0,
+            short_tp_placed_once: false,
+            short_entry_burst: true,
+            short_retry_not_before: Vec::new(),
+            carried_qty: 0.0,
+            carried_side: BookSide::Long,
+            ignored_long_qty: 0.0,
+            ignored_short_qty: 0.0,
         }
     }
 }
@@ -192,6 +240,8 @@ pub struct GridFill {
     pub price: f64,
     pub qty: f64,
     pub is_entry: bool,
+    #[serde(default)]
+    pub book_side: BookSide,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -199,6 +249,8 @@ pub struct GridOpenOrder {
     pub price: f64,
     pub qty: f64,
     pub is_entry: bool,
+    #[serde(default)]
+    pub book_side: BookSide,
 }
 
 #[derive(Debug, Clone)]
@@ -254,10 +306,25 @@ pub fn validate_arithmetic(params: &UniversalGridParams) -> Result<(), String> {
                 return Err("levels_down must be an integer >= 0".into());
             }
         }
+        DirectionMode::Neutral => {
+            if params.levels_down < 1.0 || params.levels_down.fract() != 0.0 {
+                return Err("neutral mode requires integer levels_down >= 1".into());
+            }
+            if params.levels_up < 1.0 || params.levels_up.fract() != 0.0 {
+                return Err("neutral mode requires integer levels_up >= 1".into());
+            }
+        }
     }
-    let levels = level_count(params);
-    if params.max_active_entries > 0.0 && params.max_active_entries > levels as f64 {
-        return Err("max_active_entries exceeds the enabled side's level count".into());
+    for side in active_sides(params) {
+        let levels = f64::from(level_count(params, side));
+        if params.max_active_entries > 0.0 && params.max_active_entries > levels {
+            return Err("max_active_entries exceeds that side's level count".into());
+        }
+    }
+    if params.carried_mode == CarriedMode::SingleTp
+        && !(params.carried_tp_price.is_finite() && params.carried_tp_price > 0.0)
+    {
+        return Err("single_tp requires carried_tp_price > 0".into());
     }
     if params.anchor_mode == AnchorMode::Manual
         && !(params.manual_anchor_price.is_finite() && params.manual_anchor_price > 0.0)
@@ -272,6 +339,7 @@ pub fn validate_arithmetic(params: &UniversalGridParams) -> Result<(), String> {
         ("take_profit_pct", params.take_profit_pct),
         ("stop_loss_pct", params.stop_loss_pct),
         ("timeout_seconds", params.timeout_seconds),
+        ("carried_tp_price", params.carried_tp_price),
         ("fee_rate", params.fee_rate),
     ] {
         if !value.is_finite() || value < 0.0 {
@@ -298,31 +366,53 @@ pub fn validate_lines(
     if spacing <= 0.0 {
         return Err("spacing must be > 0".into());
     }
-    let levels = level_count(params);
-    let mut previous = f64::NAN;
-    for k in 1..=levels {
-        let price = level_price(params, anchor, spacing, k, exchange.price_step);
-        if !(price.is_finite() && price > 0.0) {
-            return Err(format!("level {k} price must be > 0"));
+    for side in active_sides(params) {
+        let levels = level_count(params, side);
+        let mut previous = f64::NAN;
+        for k in 1..=levels {
+            let price = level_price(side, anchor, spacing, k, exchange.price_step);
+            if !(price.is_finite() && price > 0.0) {
+                return Err(format!("{side:?} level {k} price must be > 0"));
+            }
+            let tp = tp_price(side, price, params.tp_grids, spacing, exchange.price_step);
+            if !(tp.is_finite() && tp > 0.0) {
+                return Err(format!("{side:?} level {k} take-profit price must be > 0"));
+            }
+            if previous.is_finite() && (price - previous).abs() <= exchange.price_step * 0.5 {
+                return Err(format!("{side:?} levels {k} and {} collapse to the same tick", k - 1));
+            }
+            let qty = level_qty(params, balance, price, k, exchange);
+            if qty + QTY_EPS < exchange.min_qty {
+                return Err(format!("{side:?} level {k} qty is below min_qty"));
+            }
+            let notional = qty * price * exchange.c_mult;
+            if exchange.min_cost > 0.0 && notional + 1e-8 < exchange.min_cost {
+                return Err(format!("{side:?} level {k} notional is below min_cost"));
+            }
+            previous = price;
         }
-        let tp = tp_price(params, price, spacing, exchange.price_step);
-        if !(tp.is_finite() && tp > 0.0) {
-            return Err(format!("level {k} take-profit price must be > 0"));
-        }
-        if previous.is_finite() && (price - previous).abs() <= exchange.price_step * 0.5 {
-            return Err(format!("levels {k} and {} collapse to the same tick", k - 1));
-        }
-        let qty = level_qty(params, balance, price, k, exchange);
-        if qty + QTY_EPS < exchange.min_qty {
-            return Err(format!("level {k} qty is below min_qty"));
-        }
-        let notional = qty * price * exchange.c_mult;
-        if exchange.min_cost > 0.0 && notional + 1e-8 < exchange.min_cost {
-            return Err(format!("level {k} notional is below min_cost"));
-        }
-        previous = price;
     }
     Ok(spacing)
+}
+
+pub fn reject_new_instance(
+    params: &UniversalGridParams,
+    long_qty: f64,
+    short_qty: f64,
+) -> Result<(), String> {
+    if params.carried_mode != CarriedMode::SingleTp {
+        return Ok(());
+    }
+    let net = long_qty - short_qty;
+    match params.direction_mode {
+        DirectionMode::Long if net < -QTY_EPS => {
+            Err("single_tp long mode rejects a net short position".into())
+        }
+        DirectionMode::Short if net > QTY_EPS => {
+            Err("single_tp short mode rejects a net long position".into())
+        }
+        _ => Ok(()),
+    }
 }
 
 pub fn step(
@@ -330,15 +420,18 @@ pub fn step(
     exchange: &ExchangeParams,
     book: &OrderBook,
     balance: f64,
-    position_qty: f64,
+    long_qty: f64,
+    short_qty: f64,
     now_ms: u64,
     fills: &[GridFill],
     open_orders: &[GridOpenOrder],
     ledger: GridLedger,
     wants_entries: bool,
+    call_side: BookSide,
 ) -> Result<GridUpdate, String> {
     let mut ledger = ledger;
     if ledger.anchor <= 0.0 {
+        reject_new_instance(params, long_qty, short_qty)?;
         let anchor = match params.anchor_mode {
             AnchorMode::Manual => params.manual_anchor_price,
             AnchorMode::AutoMid => reference_price(book).ok_or("reference price is missing")?,
@@ -349,10 +442,9 @@ pub fn step(
         ledger.started_ms = now_ms;
         ledger.equity_snapshot = balance;
         ledger.entry_burst = true;
+        ledger.short_entry_burst = true;
         ledger.generation = 1;
-        if params.carried_mode == CarriedMode::Ignore {
-            ledger.ignored_qty = position_qty.abs();
-        }
+        init_carried(params, long_qty, short_qty, &mut ledger);
     }
     if ledger.equity_snapshot <= 0.0 {
         ledger.equity_snapshot = balance;
@@ -361,7 +453,7 @@ pub fn step(
     apply_fills(params, &mut ledger, fills, exchange.price_step);
     mark_snapshot(&mut ledger, open_orders, exchange.price_step);
     finalize_intents(params, &mut ledger, now_ms, exchange.price_step);
-    check_position_consistency(&mut ledger, position_qty, exchange.qty_step);
+    check_position_consistency(params, &mut ledger, long_qty, short_qty, exchange.qty_step);
 
     if ledger.phase == GridPhase::Running {
         if exit_triggered(params, &ledger, book, now_ms) {
@@ -377,18 +469,26 @@ pub fn step(
         }
     }
 
-    let entries = if ledger.phase == GridPhase::Running && wants_entries {
-        plan_entries(params, exchange, book, balance, now_ms, &mut ledger)
-    } else {
-        Vec::new()
-    };
-    let closes = if ledger.phase == GridPhase::Stopped {
-        Vec::new()
-    } else if ledger.phase == GridPhase::Closing {
-        plan_flatten(params, book, exchange, &ledger)
-    } else {
-        plan_takes(params, exchange, now_ms, &mut ledger)
-    };
+    let mut entries = Vec::new();
+    let mut closes = Vec::new();
+    for side in active_sides(params) {
+        if ledger.phase == GridPhase::Running && wants_entries {
+            entries.extend(plan_entries(
+                params, side, exchange, book, balance, now_ms, &mut ledger,
+            ));
+        }
+        if ledger.phase == GridPhase::Stopped {
+            continue;
+        } else if ledger.phase == GridPhase::Closing {
+            closes.extend(plan_flatten(params, side, book, exchange, &ledger));
+        } else {
+            closes.extend(plan_takes(params, side, exchange, now_ms, &mut ledger));
+        }
+    }
+    if params.direction_mode == DirectionMode::Neutral {
+        entries.retain(|order| order_matches_side(order, call_side));
+        closes.retain(|order| order_matches_side(order, call_side));
+    }
 
     if ledger.phase == GridPhase::Closing
         && ledger.lots.iter().all(|lot| lot.qty <= QTY_EPS)
@@ -411,10 +511,22 @@ pub fn step(
 }
 
 pub fn active_for_side(params: &UniversalGridParams, side: StrategySide) -> bool {
-    matches!(
-        (params.direction_mode, side),
-        (DirectionMode::Long, StrategySide::Long) | (DirectionMode::Short, StrategySide::Short)
-    )
+    match params.direction_mode {
+        DirectionMode::Neutral => true,
+        DirectionMode::Long => side == StrategySide::Long,
+        DirectionMode::Short => side == StrategySide::Short,
+    }
+}
+
+fn book_side_of(side: StrategySide) -> BookSide {
+    match side {
+        StrategySide::Long => BookSide::Long,
+        StrategySide::Short => BookSide::Short,
+    }
+}
+
+fn order_matches_side(order: &Order, side: BookSide) -> bool {
+    order.order_type.is_long() == (side == BookSide::Long)
 }
 
 pub fn run_request(request: &StrategyRequest<'_>, side: StrategySide) -> Option<GridUpdate> {
@@ -425,25 +537,124 @@ pub fn run_request(request: &StrategyRequest<'_>, side: StrategySide) -> Option<
         return None;
     }
     let ledger = request.grid_ledger.cloned().unwrap_or_default();
+    let (long_qty, short_qty, fills, orders) = match side {
+        StrategySide::Long => (
+            request.position.size.abs(),
+            request.other_position_qty,
+            tag_fills(request.grid_fills, BookSide::Long, request.other_fills, BookSide::Short),
+            tag_orders(request.grid_open_orders, BookSide::Long, request.other_open_orders, BookSide::Short),
+        ),
+        StrategySide::Short => (
+            request.other_position_qty,
+            request.position.size.abs(),
+            tag_fills(request.other_fills, BookSide::Long, request.grid_fills, BookSide::Short),
+            tag_orders(request.other_open_orders, BookSide::Long, request.grid_open_orders, BookSide::Short),
+        ),
+    };
     step(
         params,
         request.exchange,
         &request.state.order_book,
         request.state.balance,
-        request.position.size.abs(),
+        long_qty,
+        short_qty,
         request.now_ms,
-        request.grid_fills,
-        request.grid_open_orders,
+        &fills,
+        &orders,
         ledger,
         request.wants_entries,
+        book_side_of(side),
     )
     .ok()
 }
 
-fn level_count(params: &UniversalGridParams) -> u32 {
+fn tag_fills(left: &[GridFill], left_side: BookSide, right: &[GridFill], right_side: BookSide) -> Vec<GridFill> {
+    let mut out = Vec::with_capacity(left.len() + right.len());
+    for fill in left {
+        let mut copy = fill.clone();
+        copy.book_side = left_side;
+        out.push(copy);
+    }
+    for fill in right {
+        let mut copy = fill.clone();
+        copy.book_side = right_side;
+        out.push(copy);
+    }
+    out
+}
+
+fn tag_orders(
+    left: &[GridOpenOrder],
+    left_side: BookSide,
+    right: &[GridOpenOrder],
+    right_side: BookSide,
+) -> Vec<GridOpenOrder> {
+    let mut out = Vec::with_capacity(left.len() + right.len());
+    for order in left {
+        let mut copy = order.clone();
+        copy.book_side = left_side;
+        out.push(copy);
+    }
+    for order in right {
+        let mut copy = order.clone();
+        copy.book_side = right_side;
+        out.push(copy);
+    }
+    out
+}
+
+fn init_carried(params: &UniversalGridParams, long_qty: f64, short_qty: f64, ledger: &mut GridLedger) {
+    match params.carried_mode {
+        CarriedMode::None => {}
+        CarriedMode::Ignore => {
+            if params.direction_mode == DirectionMode::Neutral {
+                ledger.ignored_long_qty = long_qty;
+                ledger.ignored_short_qty = short_qty;
+            } else if params.direction_mode == DirectionMode::Long {
+                ledger.ignored_qty = long_qty;
+            } else {
+                ledger.ignored_qty = short_qty;
+            }
+        }
+        CarriedMode::SingleTp => match params.direction_mode {
+            DirectionMode::Long => {
+                ledger.carried_qty = long_qty;
+                ledger.carried_side = BookSide::Long;
+            }
+            DirectionMode::Short => {
+                ledger.carried_qty = short_qty;
+                ledger.carried_side = BookSide::Short;
+            }
+            DirectionMode::Neutral => {
+                let net = long_qty - short_qty;
+                if net >= 0.0 {
+                    ledger.carried_qty = net;
+                    ledger.carried_side = BookSide::Long;
+                    ledger.ignored_long_qty = short_qty;
+                    ledger.ignored_short_qty = short_qty;
+                } else {
+                    ledger.carried_qty = -net;
+                    ledger.carried_side = BookSide::Short;
+                    ledger.ignored_long_qty = long_qty;
+                    ledger.ignored_short_qty = long_qty;
+                }
+            }
+        },
+    }
+}
+
+fn active_sides(params: &UniversalGridParams) -> Vec<BookSide> {
     match params.direction_mode {
-        DirectionMode::Long => params.levels_down as u32,
-        DirectionMode::Short => params.levels_up as u32,
+        DirectionMode::Long => vec![BookSide::Long],
+        DirectionMode::Short => vec![BookSide::Short],
+        DirectionMode::Neutral => vec![BookSide::Long, BookSide::Short],
+    }
+}
+
+fn level_count(params: &UniversalGridParams, side: BookSide) -> u32 {
+    match side {
+        BookSide::Long => params.levels_down as u32,
+        BookSide::Short => params.levels_up as u32,
     }
 }
 
@@ -454,36 +665,30 @@ fn spacing_for(params: &UniversalGridParams, anchor: f64) -> f64 {
     }
 }
 
-fn is_buy(params: &UniversalGridParams) -> bool {
-    params.direction_mode == DirectionMode::Long
+fn is_long(side: BookSide) -> bool {
+    side == BookSide::Long
 }
 
-fn level_price(
-    params: &UniversalGridParams,
-    anchor: f64,
-    spacing: f64,
-    k: u32,
-    step: f64,
-) -> f64 {
-    let raw = if is_buy(params) {
+fn level_price(side: BookSide, anchor: f64, spacing: f64, k: u32, step: f64) -> f64 {
+    let raw = if is_long(side) {
         anchor - f64::from(k) * spacing
     } else {
         anchor + f64::from(k) * spacing
     };
-    if is_buy(params) {
+    if is_long(side) {
         round_down(raw, step)
     } else {
         round_up(raw, step)
     }
 }
 
-fn tp_price(params: &UniversalGridParams, entry: f64, spacing: f64, step: f64) -> f64 {
-    let raw = if is_buy(params) {
-        entry + params.tp_grids * spacing
+fn tp_price(side: BookSide, entry: f64, tp_grids: f64, spacing: f64, step: f64) -> f64 {
+    let raw = if is_long(side) {
+        entry + tp_grids * spacing
     } else {
-        entry - params.tp_grids * spacing
+        entry - tp_grids * spacing
     };
-    if is_buy(params) {
+    if is_long(side) {
         round_up(raw, step)
     } else {
         round_down(raw, step)
@@ -554,10 +759,14 @@ fn apply_fills(params: &UniversalGridParams, ledger: &mut GridLedger, fills: &[G
             continue;
         }
         let mut left = fill.qty;
+        let mut hit_carried = false;
         for intent in ledger.intents.iter_mut() {
             let kind_matches = (fill.is_entry && intent.kind == IntentKind::Entry)
                 || (!fill.is_entry && intent.kind == IntentKind::Tp);
-            if !kind_matches || !same_price(intent.price, fill.price, step) {
+            if !kind_matches
+                || intent.book_side != fill.book_side
+                || !same_price(intent.price, fill.price, step)
+            {
                 continue;
             }
             let room = (intent.qty - intent.filled_qty).max(0.0);
@@ -567,44 +776,39 @@ fn apply_fills(params: &UniversalGridParams, ledger: &mut GridLedger, fills: &[G
             }
             intent.filled_qty += take;
             intent.fill_notional += fill.price * take;
+            hit_carried |= intent.carried;
             left -= take;
             if left <= QTY_EPS {
                 break;
             }
         }
-        if !fill.is_entry {
-            reduce_lots(params, ledger, fill.price, fill.qty, step);
+        if !fill.is_entry && !hit_carried {
+            reduce_lots(params, ledger, fill, step);
         }
     }
 }
 
-fn reduce_lots(
-    params: &UniversalGridParams,
-    ledger: &mut GridLedger,
-    price: f64,
-    qty: f64,
-    step: f64,
-) {
-    let mut left = qty;
-    let fee = params.fee_rate.max(0.0);
+fn reduce_lots(params: &UniversalGridParams, ledger: &mut GridLedger, fill: &GridFill, step: f64) {
+    let mut left = fill.qty;
     let closing = ledger.phase == GridPhase::Closing;
     for lot in ledger.lots.iter_mut() {
-        if left <= QTY_EPS || lot.qty <= QTY_EPS {
+        if left <= QTY_EPS || lot.qty <= QTY_EPS || lot.book_side != fill.book_side {
             continue;
         }
-        if !closing && !same_price(lot.tp_price, price, step) {
+        if !closing && !same_price(lot.tp_price, fill.price, step) {
             continue;
         }
         let take = lot.qty.min(left);
-        ledger.realized_pnl += gross_pnl(params, lot.entry_price, price, take) - fee * price * take;
+        ledger.realized_pnl += gross_pnl(lot.book_side, lot.entry_price, fill.price, take)
+            - params.fee_rate.max(0.0) * fill.price * take;
         lot.qty -= take;
         left -= take;
     }
     ledger.lots.retain(|lot| lot.qty > QTY_EPS);
 }
 
-fn gross_pnl(params: &UniversalGridParams, entry: f64, exit: f64, qty: f64) -> f64 {
-    if is_buy(params) {
+fn gross_pnl(side: BookSide, entry: f64, exit: f64, qty: f64) -> f64 {
+    if is_long(side) {
         (exit - entry) * qty
     } else {
         (entry - exit) * qty
@@ -620,6 +824,7 @@ fn mark_snapshot(ledger: &mut GridLedger, open_orders: &[GridOpenOrder], step: f
         if let Some((idx, _)) = open_orders.iter().enumerate().find(|(idx, order)| {
             !used[*idx]
                 && order.is_entry == (intent.kind == IntentKind::Entry)
+                && order.book_side == intent.book_side
                 && same_price(order.price, intent.price, step)
         }) {
             used[idx] = true;
@@ -643,20 +848,34 @@ fn finalize_intents(
         if !terminal {
             return true;
         }
+        if intent.carried && intent.filled_qty > QTY_EPS {
+            // Applied after retain via the cloned list below.
+        }
         if intent.kind == IntentKind::Entry && intent.filled_qty > QTY_EPS {
             lots.push(intent.clone());
         } else if intent.kind == IntentKind::Entry && intent.filled_qty <= QTY_EPS {
             let backoff = (params.cooldown_seconds.max(params.reject_backoff_seconds) * 1000.0) as u64;
-            retries.push((intent.level, now_ms.saturating_add(backoff.max(1))));
+            retries.push((intent.book_side, intent.level, now_ms.saturating_add(backoff.max(1))));
+        } else if intent.carried && intent.filled_qty > QTY_EPS {
+            lots.push(intent.clone());
         }
         false
     });
     for intent in lots {
-        spawn_lot(params, ledger, &intent, step);
+        if intent.carried {
+            ledger.carried_qty = (ledger.carried_qty - intent.filled_qty).max(0.0);
+        } else {
+            spawn_lot(params, ledger, &intent, step);
+        }
     }
-    for (level, when) in retries {
-        ledger.retry_not_before.retain(|(existing, _)| *existing != level);
-        ledger.retry_not_before.push((level, when));
+    for (side, level, when) in retries {
+        let bucket = if side == BookSide::Short && params.direction_mode == DirectionMode::Neutral {
+            &mut ledger.short_retry_not_before
+        } else {
+            &mut ledger.retry_not_before
+        };
+        bucket.retain(|(existing, _)| *existing != level);
+        bucket.push((level, when));
     }
 }
 
@@ -666,7 +885,7 @@ fn spawn_lot(params: &UniversalGridParams, ledger: &mut GridLedger, intent: &Gri
         return;
     }
     let entry = intent.fill_notional / qty;
-    let tp = tp_price(params, entry, intent.spacing, step);
+    let tp = tp_price(intent.book_side, entry, params.tp_grids, intent.spacing, step);
     ledger.realized_pnl -= params.fee_rate.max(0.0) * entry * qty;
     ledger.lots.push(GridLot {
         id: ledger.next_lot_id,
@@ -675,26 +894,48 @@ fn spawn_lot(params: &UniversalGridParams, ledger: &mut GridLedger, intent: &Gri
         tp_price: tp,
         generation: intent.generation,
         level: intent.level,
+        book_side: intent.book_side,
     });
     ledger.next_lot_id += 1;
 }
 
-fn check_position_consistency(ledger: &mut GridLedger, position_qty: f64, qty_step: f64) {
+fn check_position_consistency(
+    params: &UniversalGridParams,
+    ledger: &mut GridLedger,
+    long_qty: f64,
+    short_qty: f64,
+    qty_step: f64,
+) {
     if matches!(ledger.phase, GridPhase::Stopped) {
         return;
     }
-    let lots = ledger.lots.iter().map(|lot| lot.qty).sum::<f64>();
-    let pending = ledger
-        .intents
-        .iter()
-        .filter(|intent| intent.kind == IntentKind::Entry)
-        .map(|intent| intent.filled_qty)
-        .sum::<f64>();
-    let expected = lots + pending + ledger.ignored_qty;
     let tolerance = (qty_step * 0.51).max(1e-8);
-    if (position_qty.abs() - expected).abs() > tolerance {
-        ledger.phase = GridPhase::Halted;
-        ledger.halt_reason = "position_mismatch".into();
+    for side in active_sides(params) {
+        let position = if side == BookSide::Long { long_qty } else { short_qty };
+        let lots = ledger
+            .lots
+            .iter()
+            .filter(|lot| lot.book_side == side)
+            .map(|lot| lot.qty)
+            .sum::<f64>();
+        let pending = ledger
+            .intents
+            .iter()
+            .filter(|intent| intent.kind == IntentKind::Entry && intent.book_side == side)
+            .map(|intent| intent.filled_qty)
+            .sum::<f64>();
+        let carried = if ledger.carried_side == side { ledger.carried_qty } else { 0.0 };
+        let ignored = if params.direction_mode == DirectionMode::Neutral {
+            if side == BookSide::Long { ledger.ignored_long_qty } else { ledger.ignored_short_qty }
+        } else {
+            ledger.ignored_qty
+        };
+        let expected = lots + pending + carried + ignored;
+        if (position - expected).abs() > tolerance {
+            ledger.phase = GridPhase::Halted;
+            ledger.halt_reason = "position_mismatch".into();
+            return;
+        }
     }
 }
 
@@ -711,22 +952,22 @@ fn exit_triggered(params: &UniversalGridParams, ledger: &GridLedger, book: &Orde
     if params.stop_type != StopType::None {
         let down = params.stop_loss_down_value;
         let up = params.stop_loss_up_value;
-        let hit = match (params.direction_mode, params.stop_type) {
-            (DirectionMode::Long, StopType::GridsFromAnchor) if down > 0.0 => {
-                reference <= ledger.anchor - down * ledger.spacing
-            }
-            (DirectionMode::Long, StopType::PctFromAnchor) if down > 0.0 => {
-                reference <= ledger.anchor * (1.0 - down)
-            }
-            (DirectionMode::Long, StopType::AbsolutePrice) if down > 0.0 => reference <= down,
-            (DirectionMode::Short, StopType::GridsFromAnchor) if up > 0.0 => {
-                reference >= ledger.anchor + up * ledger.spacing
-            }
-            (DirectionMode::Short, StopType::PctFromAnchor) if up > 0.0 => {
-                reference >= ledger.anchor * (1.0 + up)
-            }
-            (DirectionMode::Short, StopType::AbsolutePrice) if up > 0.0 => reference >= up,
+        let down_hit = match params.stop_type {
+            StopType::GridsFromAnchor if down > 0.0 => reference <= ledger.anchor - down * ledger.spacing,
+            StopType::PctFromAnchor if down > 0.0 => reference <= ledger.anchor * (1.0 - down),
+            StopType::AbsolutePrice if down > 0.0 => reference <= down,
             _ => false,
+        };
+        let up_hit = match params.stop_type {
+            StopType::GridsFromAnchor if up > 0.0 => reference >= ledger.anchor + up * ledger.spacing,
+            StopType::PctFromAnchor if up > 0.0 => reference >= ledger.anchor * (1.0 + up),
+            StopType::AbsolutePrice if up > 0.0 => reference >= up,
+            _ => false,
+        };
+        let hit = match params.direction_mode {
+            DirectionMode::Long => down_hit,
+            DirectionMode::Short => up_hit,
+            DirectionMode::Neutral => down_hit || up_hit,
         };
         if hit {
             return true;
@@ -748,8 +989,27 @@ fn exit_triggered(params: &UniversalGridParams, ledger: &GridLedger, book: &Orde
 fn unrealized(params: &UniversalGridParams, ledger: &GridLedger, reference: f64) -> f64 {
     let fee = params.fee_rate.max(0.0);
     ledger.lots.iter().map(|lot| {
-        gross_pnl(params, lot.entry_price, reference, lot.qty) - fee * reference * lot.qty
+        gross_pnl(lot.book_side, lot.entry_price, reference, lot.qty) - fee * reference * lot.qty
     }).sum()
+}
+
+fn follow_anchor(
+    params: &UniversalGridParams,
+    ledger: &GridLedger,
+    reference: f64,
+    trigger: f64,
+) -> Option<(f64, bool)> {
+    let up_beyond = reference - (ledger.anchor + trigger * ledger.spacing);
+    let down_beyond = (ledger.anchor - trigger * ledger.spacing) - reference;
+    if params.direction_mode != DirectionMode::Short && up_beyond > 0.0 {
+        let steps = (up_beyond / ledger.spacing).ceil().max(1.0);
+        Some((ledger.anchor + steps * ledger.spacing, false))
+    } else if params.direction_mode != DirectionMode::Long && down_beyond > 0.0 {
+        let steps = (down_beyond / ledger.spacing).ceil().max(1.0);
+        Some((ledger.anchor - steps * ledger.spacing, false))
+    } else {
+        None
+    }
 }
 
 fn maybe_move(
@@ -767,44 +1027,21 @@ fn maybe_move(
         return;
     };
     let trigger = params.move_trigger_grids;
-    let levels = f64::from(level_count(params));
+    let down_levels = f64::from(level_count(params, BookSide::Long));
+    let up_levels = f64::from(level_count(params, BookSide::Short));
     let proposed = match params.move_mode {
         MoveMode::Fixed => None,
-        MoveMode::Follow => {
-            let boundary = if is_buy(params) {
-                ledger.anchor + trigger * ledger.spacing
-            } else {
-                ledger.anchor - trigger * ledger.spacing
-            };
-            let beyond = if is_buy(params) {
-                reference - boundary
-            } else {
-                boundary - reference
-            };
-            if beyond <= 0.0 {
-                None
-            } else {
-                let steps = (beyond / ledger.spacing).ceil().max(1.0);
-                let anchor = if is_buy(params) {
-                    ledger.anchor + steps * ledger.spacing
-                } else {
-                    ledger.anchor - steps * ledger.spacing
-                };
-                Some((anchor, false))
-            }
-        }
+        MoveMode::Follow => follow_anchor(params, ledger, reference, trigger),
         MoveMode::Reset => {
-            let outer = if is_buy(params) {
-                ledger.anchor - (levels + trigger) * ledger.spacing
-            } else {
-                ledger.anchor + (levels + trigger) * ledger.spacing
-            };
-            let breached = if is_buy(params) {
-                reference < outer || (trigger == 0.0 && reference <= ledger.anchor - levels * ledger.spacing)
-            } else {
-                reference > outer || (trigger == 0.0 && reference >= ledger.anchor + levels * ledger.spacing)
-            };
-            if breached {
+            let lower = ledger.anchor - (down_levels + trigger) * ledger.spacing;
+            let upper = ledger.anchor + (up_levels + trigger) * ledger.spacing;
+            let down = params.direction_mode != DirectionMode::Short
+                && (reference < lower
+                    || (trigger == 0.0 && down_levels > 0.0 && reference <= ledger.anchor - down_levels * ledger.spacing));
+            let up = params.direction_mode != DirectionMode::Long
+                && (reference > upper
+                    || (trigger == 0.0 && up_levels > 0.0 && reference >= ledger.anchor + up_levels * ledger.spacing));
+            if down || up {
                 Some((reference, true))
             } else {
                 None
@@ -820,6 +1057,7 @@ fn maybe_move(
             ledger.anchor = anchor;
             ledger.spacing = spacing;
             ledger.entry_burst = burst;
+            ledger.short_entry_burst = burst;
             for intent in ledger.intents.iter_mut() {
                 if intent.kind == IntentKind::Entry && intent.generation != ledger.generation {
                     intent.cancel_requested = true;
@@ -839,8 +1077,43 @@ fn maybe_move(
     }
 }
 
+fn gate_burst(ledger: &GridLedger, params: &UniversalGridParams, side: BookSide) -> bool {
+    if side == BookSide::Short && params.direction_mode == DirectionMode::Neutral {
+        ledger.short_entry_burst
+    } else {
+        ledger.entry_burst
+    }
+}
+
+fn gate_last_entry(ledger: &GridLedger, params: &UniversalGridParams, side: BookSide) -> u64 {
+    if side == BookSide::Short && params.direction_mode == DirectionMode::Neutral {
+        ledger.short_last_entry_ms
+    } else {
+        ledger.last_entry_ms
+    }
+}
+
+fn set_gate_entry(ledger: &mut GridLedger, params: &UniversalGridParams, side: BookSide, now_ms: u64) {
+    if side == BookSide::Short && params.direction_mode == DirectionMode::Neutral {
+        ledger.short_last_entry_ms = now_ms;
+        ledger.short_entry_burst = false;
+    } else {
+        ledger.last_entry_ms = now_ms;
+        ledger.entry_burst = false;
+    }
+}
+
+fn retry_list<'a>(ledger: &'a GridLedger, params: &UniversalGridParams, side: BookSide) -> &'a [(u32, u64)] {
+    if side == BookSide::Short && params.direction_mode == DirectionMode::Neutral {
+        &ledger.short_retry_not_before
+    } else {
+        &ledger.retry_not_before
+    }
+}
+
 fn plan_entries(
     params: &UniversalGridParams,
+    side: BookSide,
     exchange: &ExchangeParams,
     book: &OrderBook,
     balance: f64,
@@ -850,15 +1123,18 @@ fn plan_entries(
     if ledger.phase != GridPhase::Running {
         return Vec::new();
     }
-    let levels = level_count(params);
+    let levels = level_count(params, side);
+    if levels == 0 {
+        return Vec::new();
+    }
     let max_n = if params.max_active_entries <= 0.0 {
         levels as usize
     } else {
         params.max_active_entries as usize
     };
     let cooldown_ms = (params.cooldown_seconds * 1000.0) as u64;
-    let burst = ledger.entry_burst || cooldown_ms == 0;
-    let gate_open = burst || now_ms.saturating_sub(ledger.last_entry_ms) >= cooldown_ms;
+    let burst = gate_burst(ledger, params, side) || cooldown_ms == 0;
+    let gate_open = burst || now_ms.saturating_sub(gate_last_entry(ledger, params, side)) >= cooldown_ms;
     let ask = book.ask;
     let bid = book.bid;
 
@@ -868,6 +1144,7 @@ fn plan_entries(
         .enumerate()
         .filter(|(_, intent)| {
             intent.kind == IntentKind::Entry
+                && intent.book_side == side
                 && intent.generation == ledger.generation
                 && !intent.cancel_requested
                 && (intent.seen || now_ms.saturating_sub(intent.placed_ms) < SNAPSHOT_GRACE_MS)
@@ -878,22 +1155,21 @@ fn plan_entries(
     let mut fresh: Vec<u32> = Vec::new();
     let passive_empty: Vec<u32> = (1..=levels)
         .filter(|k| {
-            let price = level_price(params, ledger.anchor, ledger.spacing, *k, exchange.price_step);
-            let passive = if is_buy(params) {
+            let price = level_price(side, ledger.anchor, ledger.spacing, *k, exchange.price_step);
+            let passive = if is_long(side) {
                 ask.is_finite() && price < ask
             } else {
                 bid.is_finite() && price > bid
             };
-            let retry = ledger
-                .retry_not_before
+            let retry = retry_list(ledger, params, side)
                 .iter()
                 .find(|(level, _)| level == k)
                 .map(|(_, when)| *when)
                 .unwrap_or(0);
             let occupied = ledger.lots.iter().any(|lot| {
-                lot.generation == ledger.generation && lot.level == *k && lot.qty > QTY_EPS
+                lot.book_side == side && lot.generation == ledger.generation && lot.level == *k && lot.qty > QTY_EPS
             }) || ledger.intents.iter().any(|intent| {
-                intent.kind == IntentKind::Entry && intent.generation == ledger.generation && intent.level == *k
+                intent.book_side == side && intent.kind == IntentKind::Entry && intent.generation == ledger.generation && intent.level == *k
             });
             passive && retry <= now_ms && !occupied
         })
@@ -904,7 +1180,7 @@ fn plan_entries(
         let qty = level_qty(
             params,
             balance,
-            level_price(params, ledger.anchor, ledger.spacing, level, exchange.price_step),
+            level_price(side, ledger.anchor, ledger.spacing, level, exchange.price_step),
             level,
             exchange,
         );
@@ -912,8 +1188,8 @@ fn plan_entries(
             if !gate_open && !activated {
                 break;
             }
-            let price = level_price(params, ledger.anchor, ledger.spacing, level, exchange.price_step);
-            if !fits_cap(params, ledger, &live, &fresh, qty, price, exchange) {
+            let price = level_price(side, ledger.anchor, ledger.spacing, level, exchange.price_step);
+            if !fits_cap(params, side, ledger, &live, &fresh, qty, price, exchange) {
                 break;
             }
             fresh.push(level);
@@ -927,8 +1203,8 @@ fn plan_entries(
                 continue;
             }
             let dropped = live.remove(far_pos);
-            let price = level_price(params, ledger.anchor, ledger.spacing, level, exchange.price_step);
-            if !fits_cap(params, ledger, &live, &fresh, qty, price, exchange) {
+            let price = level_price(side, ledger.anchor, ledger.spacing, level, exchange.price_step);
+            if !fits_cap(params, side, ledger, &live, &fresh, qty, price, exchange) {
                 live.insert(far_pos, dropped);
                 break;
             }
@@ -941,16 +1217,15 @@ fn plan_entries(
         }
     }
     if activated {
-        ledger.last_entry_ms = now_ms;
-        ledger.entry_burst = false;
+        set_gate_entry(ledger, params, side, now_ms);
     }
     let mut orders = Vec::new();
     for index in &live {
         let intent = &ledger.intents[*index];
-        orders.push(signed_order(params, intent.price, intent.qty, true));
+        orders.push(signed_order(side, intent.price, intent.qty, true));
     }
     for level in fresh {
-        let price = level_price(params, ledger.anchor, ledger.spacing, level, exchange.price_step);
+        let price = level_price(side, ledger.anchor, ledger.spacing, level, exchange.price_step);
         let qty = level_qty(params, balance, price, level, exchange);
         ledger.intents.push(GridIntent {
             kind: IntentKind::Entry,
@@ -965,8 +1240,10 @@ fn plan_entries(
             spacing: ledger.spacing,
             cancel_requested: false,
             seen: false,
+            book_side: side,
+            carried: false,
         });
-        orders.push(signed_order(params, price, qty, true));
+        orders.push(signed_order(side, price, qty, true));
     }
     orders
 }
@@ -980,6 +1257,7 @@ fn farthest_live(ledger: &GridLedger, live: &[usize]) -> Option<usize> {
 
 fn fits_cap(
     params: &UniversalGridParams,
+    side: BookSide,
     ledger: &GridLedger,
     live: &[usize],
     fresh: &[u32],
@@ -997,7 +1275,7 @@ fn fits_cap(
         notional += rest * intent.price;
     }
     for level in fresh {
-        let price = level_price(params, ledger.anchor, ledger.spacing, *level, exchange.price_step);
+        let price = level_price(side, ledger.anchor, ledger.spacing, *level, exchange.price_step);
         let q = level_qty(params, ledger.equity_snapshot.max(1.0), price, *level, exchange);
         qty += q;
         notional += q * price;
@@ -1011,8 +1289,29 @@ fn fits_cap(
     true
 }
 
+fn tp_gate_open(ledger: &GridLedger, params: &UniversalGridParams, side: BookSide, now_ms: u64) -> bool {
+    let (placed, last) = if side == BookSide::Short && params.direction_mode == DirectionMode::Neutral {
+        (ledger.short_tp_placed_once, ledger.short_last_tp_ms)
+    } else {
+        (ledger.tp_placed_once, ledger.last_tp_ms)
+    };
+    let cooldown_ms = (params.tp_cooldown_seconds * 1000.0) as u64;
+    !placed || cooldown_ms == 0 || now_ms.saturating_sub(last) >= cooldown_ms
+}
+
+fn mark_tp_placed(ledger: &mut GridLedger, params: &UniversalGridParams, side: BookSide, now_ms: u64) {
+    if side == BookSide::Short && params.direction_mode == DirectionMode::Neutral {
+        ledger.short_tp_placed_once = true;
+        ledger.short_last_tp_ms = now_ms;
+    } else {
+        ledger.tp_placed_once = true;
+        ledger.last_tp_ms = now_ms;
+    }
+}
+
 fn plan_takes(
     params: &UniversalGridParams,
+    side: BookSide,
     exchange: &ExchangeParams,
     now_ms: u64,
     ledger: &mut GridLedger,
@@ -1024,13 +1323,13 @@ fn plan_takes(
         .lots
         .iter()
         .enumerate()
-        .filter(|(_, lot)| lot.qty > QTY_EPS)
+        .filter(|(_, lot)| lot.book_side == side && lot.qty > QTY_EPS)
         .map(|(index, _)| index)
         .collect();
     lots.sort_by(|left, right| {
         let a = ledger.lots[*left].tp_price;
         let b = ledger.lots[*right].tp_price;
-        if is_buy(params) {
+        if is_long(side) {
             a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal)
         } else {
             b.partial_cmp(&a).unwrap_or(std::cmp::Ordering::Equal)
@@ -1039,15 +1338,14 @@ fn plan_takes(
     let slots = params.max_active_tp as usize;
     let chosen: Vec<usize> = lots.into_iter().take(slots).collect();
     let cooldown_ms = (params.tp_cooldown_seconds * 1000.0) as u64;
-    let gate_open = !ledger.tp_placed_once
-        || cooldown_ms == 0
-        || now_ms.saturating_sub(ledger.last_tp_ms) >= cooldown_ms;
+    let gate_open = tp_gate_open(ledger, params, side, now_ms);
     let mut placed_new = false;
     let mut orders: Vec<(f64, f64)> = Vec::new();
     for lot_index in &chosen {
         let lot = &ledger.lots[*lot_index];
         let existing = ledger.intents.iter().find(|intent| {
             intent.kind == IntentKind::Tp
+                && intent.book_side == side
                 && intent.lot_id == lot.id
                 && (intent.seen || now_ms.saturating_sub(intent.placed_ms) < SNAPSHOT_GRACE_MS)
                 && !intent.cancel_requested
@@ -1075,15 +1373,16 @@ fn plan_takes(
             spacing: ledger.spacing,
             cancel_requested: false,
             seen: false,
+            book_side: side,
+            carried: false,
         });
         orders.push((price, qty));
         placed_new = true;
-        ledger.tp_placed_once = true;
-        ledger.last_tp_ms = now_ms;
+        mark_tp_placed(ledger, params, side, now_ms);
     }
     if gate_open {
         for intent in ledger.intents.iter_mut() {
-            if intent.kind != IntentKind::Tp {
+            if intent.kind != IntentKind::Tp || intent.book_side != side || intent.carried {
                 continue;
             }
             let still = orders.iter().any(|(price, _)| same_price(*price, intent.price, exchange.price_step));
@@ -1092,20 +1391,55 @@ fn plan_takes(
             }
         }
     }
-    merge_orders(params, orders, false)
+    if ledger.carried_qty > QTY_EPS && ledger.carried_side == side {
+        let resting = ledger.intents.iter().any(|intent| {
+            intent.carried
+                && intent.book_side == side
+                && (intent.seen || now_ms.saturating_sub(intent.placed_ms) < SNAPSHOT_GRACE_MS)
+        });
+        if !resting {
+            ledger.intents.push(GridIntent {
+                kind: IntentKind::Tp,
+                level: 0,
+                lot_id: 0,
+                price: params.carried_tp_price,
+                qty: ledger.carried_qty,
+                filled_qty: 0.0,
+                fill_notional: 0.0,
+                placed_ms: now_ms,
+                generation: ledger.generation,
+                spacing: ledger.spacing,
+                cancel_requested: false,
+                seen: false,
+                book_side: side,
+                carried: true,
+            });
+        }
+        orders.push((params.carried_tp_price, ledger.carried_qty));
+    }
+    merge_orders(side, orders, false)
 }
 
 fn plan_flatten(
     params: &UniversalGridParams,
+    side: BookSide,
     book: &OrderBook,
     exchange: &ExchangeParams,
     ledger: &GridLedger,
 ) -> Vec<Order> {
-    let qty = ledger.lots.iter().map(|lot| lot.qty).sum::<f64>();
+    let mut qty = ledger
+        .lots
+        .iter()
+        .filter(|lot| lot.book_side == side)
+        .map(|lot| lot.qty)
+        .sum::<f64>();
+    if ledger.carried_side == side {
+        qty += ledger.carried_qty;
+    }
     if qty <= QTY_EPS {
         return Vec::new();
     }
-    let price = if is_buy(params) {
+    let price = if is_long(side) {
         round_down(book.bid, exchange.price_step)
     } else {
         round_up(book.ask, exchange.price_step)
@@ -1113,10 +1447,11 @@ fn plan_flatten(
     if !(price.is_finite() && price > 0.0) {
         return Vec::new();
     }
-    vec![signed_order(params, price, qty, false)]
+    let _ = params;
+    vec![signed_order(side, price, qty, false)]
 }
 
-fn merge_orders(params: &UniversalGridParams, mut parts: Vec<(f64, f64)>, entry: bool) -> Vec<Order> {
+fn merge_orders(side: BookSide, mut parts: Vec<(f64, f64)>, entry: bool) -> Vec<Order> {
     parts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
     let mut merged: Vec<(f64, f64)> = Vec::new();
     for (price, qty) in parts {
@@ -1130,12 +1465,12 @@ fn merge_orders(params: &UniversalGridParams, mut parts: Vec<(f64, f64)>, entry:
     }
     merged
         .into_iter()
-        .map(|(price, qty)| signed_order(params, price, qty, entry))
+        .map(|(price, qty)| signed_order(side, price, qty, entry))
         .collect()
 }
 
-fn signed_order(params: &UniversalGridParams, price: f64, qty: f64, entry: bool) -> Order {
-    let long = is_buy(params);
+fn signed_order(side: BookSide, price: f64, qty: f64, entry: bool) -> Order {
+    let long = is_long(side);
     let signed = if long == entry { qty } else { -qty };
     let order_type = match (long, entry) {
         (true, true) => OrderType::EntryUniversalGridLong,
@@ -1215,6 +1550,7 @@ mod tests {
             stop_loss_pct: 0.0,
             timeout_seconds: 0.0,
             carried_mode: CarriedMode::None,
+            carried_tp_price: 0.0,
             fee_rate: 0.0,
         }
     }
@@ -1240,11 +1576,13 @@ mod tests {
             &book(bid, ask),
             10_000.0,
             position,
+            0.0,
             now_ms,
             fills,
             open,
             ledger,
             wants_entries,
+            BookSide::Long,
         )
         .expect("step")
     }
@@ -1256,6 +1594,7 @@ mod tests {
                 price: order.price,
                 qty: order.qty.abs(),
                 is_entry: order.order_type.is_entry(),
+                book_side: if order.order_type.is_long() { BookSide::Long } else { BookSide::Short },
             })
             .collect()
     }
@@ -1276,14 +1615,14 @@ mod tests {
         let _open = opens_from(&{
             let mut orders = Vec::new();
             for intent in &started.ledger.intents {
-                orders.push(signed_order(&params, intent.price, intent.qty, true));
+                orders.push(signed_order(BookSide::Long, intent.price, intent.qty, true));
             }
             orders
         });
         let fills = vec![
-            GridFill { trade_id: "a".into(), timestamp_ms: 1_000, price: 99.0, qty: 1.0, is_entry: true },
-            GridFill { trade_id: "b".into(), timestamp_ms: 1_000, price: 98.0, qty: 1.0, is_entry: true },
-            GridFill { trade_id: "c".into(), timestamp_ms: 1_000, price: 97.0, qty: 1.0, is_entry: true },
+            GridFill { trade_id: "a".into(), timestamp_ms: 1_000, price: 99.0, qty: 1.0, is_entry: true, book_side: BookSide::Long },
+            GridFill { trade_id: "b".into(), timestamp_ms: 1_000, price: 98.0, qty: 1.0, is_entry: true, book_side: BookSide::Long },
+            GridFill { trade_id: "c".into(), timestamp_ms: 1_000, price: 97.0, qty: 1.0, is_entry: true, book_side: BookSide::Long },
         ];
         let filled = drive(&params, started.ledger, 20_000, 89.9, 90.1, 3.0, &fills, &[], true);
         assert_eq!(filled.ledger.lots.len(), 3);
@@ -1313,6 +1652,7 @@ mod tests {
                 price,
                 qty: 1.0,
                 is_entry: true,
+                book_side: BookSide::Long,
             })
             .collect();
         let held = drive(&params, started.ledger, 15_000, 110.0, 110.2, 3.0, &fills, &[], true);
@@ -1328,6 +1668,7 @@ mod tests {
             price: tp.price,
             qty: 1.0,
             is_entry: false,
+            book_side: BookSide::Long,
         }];
         let after = drive(&params, held.ledger, 20_000, 110.0, 110.2, 2.0, &close_fill, &[], true);
         assert_eq!(after.ledger.lots.len(), 2);
@@ -1353,12 +1694,12 @@ mod tests {
         let started = drive(&params, GridLedger::default(), 0, 100.0, 100.2, 0.0, &[], &[], true);
         assert_eq!(started.ledger.intents.len(), 2);
         let _open = opens_from(&[
-            signed_order(&params, 99.0, 1.0, true),
-            signed_order(&params, 98.0, 1.0, true),
+            signed_order(BookSide::Long, 99.0, 1.0, true),
+            signed_order(BookSide::Long, 98.0, 1.0, true),
         ]);
         let fills = vec![
-            GridFill { trade_id: "1".into(), timestamp_ms: 1, price: 99.0, qty: 1.0, is_entry: true },
-            GridFill { trade_id: "2".into(), timestamp_ms: 1, price: 98.0, qty: 1.0, is_entry: true },
+            GridFill { trade_id: "1".into(), timestamp_ms: 1, price: 99.0, qty: 1.0, is_entry: true, book_side: BookSide::Long },
+            GridFill { trade_id: "2".into(), timestamp_ms: 1, price: 98.0, qty: 1.0, is_entry: true, book_side: BookSide::Long },
         ];
         let full = drive(&params, started.ledger, 20_000, 100.0, 100.2, 2.0, &fills, &[], true);
         assert_eq!(full.ledger.lots.len(), 2);
@@ -1371,7 +1712,7 @@ mod tests {
             100.0,
             100.2,
             1.0,
-            &[GridFill { trade_id: "c".into(), timestamp_ms: 30_000, price: tp, qty: 1.0, is_entry: false }],
+            &[GridFill { trade_id: "c".into(), timestamp_ms: 30_000, price: tp, qty: 1.0, is_entry: false, book_side: BookSide::Long }],
             &[],
             true,
         );
@@ -1399,7 +1740,7 @@ mod tests {
         params.max_active_entries = 2.0;
         params.cooldown_seconds = 0.0;
         let started = drive(&params, GridLedger::default(), 0, 100.0, 100.2, 0.0, &[], &[], true);
-        let open = opens_from(&[signed_order(&params, 99.0, 1.0, true)]);
+        let open = opens_from(&[signed_order(BookSide::Long, 99.0, 1.0, true)]);
         let filled = drive(
             &params,
             started.ledger,
@@ -1407,7 +1748,7 @@ mod tests {
             99.5,
             99.7,
             1.0,
-            &[GridFill { trade_id: "e".into(), timestamp_ms: 20_000, price: 99.0, qty: 1.0, is_entry: true }],
+            &[GridFill { trade_id: "e".into(), timestamp_ms: 20_000, price: 99.0, qty: 1.0, is_entry: true, book_side: BookSide::Long }],
             &open,
             true,
         );
@@ -1430,16 +1771,75 @@ mod tests {
     }
 
     #[test]
-    fn neutral_and_single_tp_are_not_in_the_param_enums() {
-        let raw = r#"{"direction_mode":"neutral"}"#;
-        assert!(serde_json::from_str::<DirectionMode>(raw).is_err());
-        assert!(serde_json::from_str::<CarriedMode>(r#""single_tp""#).is_err());
+    fn neutral_lays_both_sides_from_one_anchor() {
+        let mut params = long_params();
+        params.direction_mode = DirectionMode::Neutral;
+        params.levels_down = 2.0;
+        params.levels_up = 2.0;
+        params.max_active_entries = 2.0;
+        params.cooldown_seconds = 0.0;
+        let update = drive(&params, GridLedger::default(), 0, 99.8, 100.2, 0.0, &[], &[], true);
+        let buys: Vec<_> = update.ledger.intents.iter().filter(|intent| intent.book_side == BookSide::Long).map(|intent| intent.price).collect();
+        let sells: Vec<_> = update.ledger.intents.iter().filter(|intent| intent.book_side == BookSide::Short).map(|intent| intent.price).collect();
+        assert_eq!(buys, vec![99.0, 98.0]);
+        assert_eq!(sells, vec![101.0, 102.0]);
+        assert!(update.entries.iter().all(|order| order.order_type.is_long()));
+        assert!(update.closes.is_empty());
+    }
+
+    #[test]
+    fn single_tp_places_one_manual_close_outside_the_slot_limit() {
+        let mut params = long_params();
+        params.carried_mode = CarriedMode::SingleTp;
+        params.carried_tp_price = 110.0;
+        params.max_active_tp = 1.0;
+        params.max_active_entries = 1.0;
+        let update = drive(&params, GridLedger::default(), 0, 100.0, 100.2, 2.0, &[], &[], true);
+        assert!((update.ledger.carried_qty - 2.0).abs() < 1e-9);
+        assert!(update.closes.iter().any(|order| (order.price - 110.0).abs() < 1e-9 && (order.qty + 2.0).abs() < 1e-9));
+        assert!(update.ledger.realized_pnl.abs() < 1e-9);
+        let filled = drive(
+            &params,
+            update.ledger,
+            20_000,
+            110.0,
+            110.2,
+            0.0,
+            &[GridFill { trade_id: "carry".into(), timestamp_ms: 20_000, price: 110.0, qty: 2.0, is_entry: false, book_side: BookSide::Long }],
+            &[],
+            true,
+        );
+        assert!(filled.ledger.carried_qty < 1e-9);
+        assert!(filled.ledger.realized_pnl.abs() < 1e-9);
+        assert_ne!(filled.ledger.phase, GridPhase::Halted);
+    }
+
+    #[test]
+    fn single_tp_rejects_the_opposite_net_position() {
+        let mut params = long_params();
+        params.carried_mode = CarriedMode::SingleTp;
+        params.carried_tp_price = 110.0;
+        let err = step(
+            &params,
+            &exchange(),
+            &book(100.0, 100.2),
+            10_000.0,
+            0.0,
+            1.0,
+            0,
+            &[],
+            &[],
+            GridLedger::default(),
+            true,
+            BookSide::Long,
+        );
+        assert!(err.is_err());
     }
 
     #[test]
     fn same_take_profit_prices_merge() {
-        let params = long_params();
-        let orders = merge_orders(&params, vec![(98.0, 1.0), (98.0, 1.0)], false);
+        let _params = long_params();
+        let orders = merge_orders(BookSide::Long, vec![(98.0, 1.0), (98.0, 1.0)], false);
         assert_eq!(orders.len(), 1);
         assert!((orders[0].qty + 2.0).abs() < 1e-9);
     }

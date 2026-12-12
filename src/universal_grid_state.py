@@ -61,8 +61,18 @@ def validate_startup(config: dict) -> None:
             problems.append(f"bot.{side}.entry_cooldown.base_duration_minutes must be 0")
         grid = ((side_cfg.get("strategy") or {}).get("universal_grid") or {})
         mode = grid.get("direction_mode")
-        if mode not in {"long", "short"}:
-            problems.append(f"bot.{side}.strategy.universal_grid.direction_mode must be long or short")
+        if mode not in {"long", "short", "neutral"}:
+            problems.append(f"bot.{side}.strategy.universal_grid.direction_mode must be long, short, or neutral")
+        carried = grid.get("carried_mode", "none")
+        if carried not in {"none", "ignore", "single_tp"}:
+            problems.append(f"bot.{side}.strategy.universal_grid.carried_mode is invalid")
+        if carried == "single_tp":
+            try:
+                price = float(grid.get("carried_tp_price") or 0.0)
+            except (TypeError, ValueError):
+                price = 0.0
+            if price <= 0.0:
+                problems.append(f"bot.{side}.strategy.universal_grid.carried_tp_price must be > 0")
     long_mode = (((bot.get("long") or {}).get("strategy") or {}).get("universal_grid") or {}).get(
         "direction_mode"
     )
@@ -153,6 +163,7 @@ def fills_for_side(
                 "price": price,
                 "qty": qty,
                 "is_entry": is_entry,
+                "book_side": pside,
             }
         )
     return fills
@@ -172,7 +183,7 @@ def open_orders_for_side(orders: Iterable[dict], pside: str) -> list[dict]:
             continue
         side = str(order.get("side") or "").lower()
         is_entry = (pside == "long" and side == "buy") or (pside == "short" and side == "sell")
-        snapshot.append({"price": price, "qty": abs(qty), "is_entry": is_entry})
+        snapshot.append({"price": price, "qty": abs(qty), "is_entry": is_entry, "book_side": pside})
     return snapshot
 
 

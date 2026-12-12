@@ -405,6 +405,9 @@ mod tests {
             grid_ledger: None,
             grid_fills: &[],
             grid_open_orders: &[],
+            other_position_qty: 0.0,
+            other_fills: &[],
+            other_open_orders: &[],
         }
     }
 

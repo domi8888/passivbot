@@ -3136,6 +3136,11 @@ impl<'a> Backtest<'a> {
             price,
             qty: order.qty.abs(),
             is_entry,
+            book_side: if is_long {
+                crate::strategies::universal_grid::BookSide::Long
+            } else {
+                crate::strategies::universal_grid::BookSide::Short
+            },
         };
         if is_long {
             self.grid_fills_long[idx].push(fill);
@@ -3173,6 +3178,11 @@ impl<'a> Backtest<'a> {
                     price: order.order.price,
                     qty: order.order.qty.abs(),
                     is_entry,
+                    book_side: if order.order.order_type.is_long() {
+                        crate::strategies::universal_grid::BookSide::Long
+                    } else {
+                        crate::strategies::universal_grid::BookSide::Short
+                    },
                 });
             }
         }

@@ -3010,6 +3010,22 @@ mod core {
             input.global.strategy_kind,
             crate::strategies::StrategyKind::UniversalGrid
         );
+        if is_universal_grid {
+            if let crate::strategies::StrategyParams::UniversalGrid(grid_params) = &strategy_params {
+                let fresh = side.grid_ledger.as_ref().map(|ledger| ledger.anchor <= 0.0).unwrap_or(true);
+                if fresh {
+                    let (long_qty, short_qty) = match pside {
+                        PositionSide::Long => (side.position.size.abs(), symbol.short.position.size.abs()),
+                        PositionSide::Short => (symbol.long.position.size.abs(), side.position.size.abs()),
+                    };
+                    crate::strategies::universal_grid::reject_new_instance(grid_params, long_qty, short_qty)
+                        .map_err(|details| OrchestratorError::InvalidStrategyParams {
+                            symbol_idx: symbol.symbol_idx,
+                            details,
+                        })?;
+                }
+            }
+        }
         let cooldown_minutes = if is_universal_grid || !wants_entries {
             0.0
         } else {
@@ -3050,6 +3066,21 @@ mod core {
                 grid_ledger: side.grid_ledger.as_ref(),
                 grid_fills: side.grid_fills.as_slice(),
                 grid_open_orders: side.grid_open_orders.as_slice(),
+                other_position_qty: {
+                    let other = match pside {
+                        PositionSide::Long => &symbol.short,
+                        PositionSide::Short => &symbol.long,
+                    };
+                    other.position.size.abs()
+                },
+                other_fills: match pside {
+                    PositionSide::Long => symbol.short.grid_fills.as_slice(),
+                    PositionSide::Short => symbol.long.grid_fills.as_slice(),
+                },
+                other_open_orders: match pside {
+                    PositionSide::Long => symbol.short.grid_open_orders.as_slice(),
+                    PositionSide::Short => symbol.long.grid_open_orders.as_slice(),
+                },
             },
         );
         let mut entries = Vec::new();

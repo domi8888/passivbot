@@ -908,6 +908,9 @@ mod tests {
             grid_ledger: None,
             grid_fills: &[],
             grid_open_orders: &[],
+            other_position_qty: 0.0,
+            other_fills: &[],
+            other_open_orders: &[],
         };
 
         let generated = generate_orders(StrategySide::Long, request);
@@ -1087,6 +1090,9 @@ mod tests {
             grid_ledger: None,
             grid_fills: &[],
             grid_open_orders: &[],
+            other_position_qty: 0.0,
+            other_fills: &[],
+            other_open_orders: &[],
         };
 
         let generated = generate_orders(StrategySide::Long, request);
@@ -1165,6 +1171,9 @@ mod tests {
             grid_ledger: None,
             grid_fills: &[],
             grid_open_orders: &[],
+            other_position_qty: 0.0,
+            other_fills: &[],
+            other_open_orders: &[],
         };
         let long_request = StrategyRequest {
             wants_entries: true,
@@ -1182,6 +1191,9 @@ mod tests {
             grid_ledger: None,
             grid_fills: &[],
             grid_open_orders: &[],
+            other_position_qty: 0.0,
+            other_fills: &[],
+            other_open_orders: &[],
         };
         let opposite_request = StrategyRequest {
             wants_entries: true,
@@ -1199,6 +1211,9 @@ mod tests {
             grid_ledger: None,
             grid_fills: &[],
             grid_open_orders: &[],
+            other_position_qty: 0.0,
+            other_fills: &[],
+            other_open_orders: &[],
         };
 
         let flat_qty = generate_orders(StrategySide::Long, flat_request).entries[0].qty;
