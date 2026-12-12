@@ -18006,6 +18006,34 @@ class Passivbot:
             log_ranges_long,
         )
 
+    def _log_universal_grid_halts(self, grid_sides) -> None:
+        """Surface a halted grid ledger; it otherwise only exists in the state file."""
+        seen = getattr(self, "_universal_grid_halt_seen", None)
+        if not isinstance(seen, set):
+            seen = set()
+            self._universal_grid_halt_seen = seen
+        current = set()
+        for item in grid_sides or []:
+            if not isinstance(item, dict):
+                continue
+            ledger = item.get("ledger") or {}
+            if str(ledger.get("phase") or "") != "halted":
+                continue
+            key = (
+                str(item.get("pside") or ""),
+                str(ledger.get("halt_reason") or ""),
+            )
+            current.add(key)
+            if key not in seen:
+                logging.error(
+                    "[universal_grid] %s ledger halted: %s (anchor=%s lots=%d)",
+                    key[0],
+                    key[1] or "unknown",
+                    ledger.get("anchor"),
+                    len(ledger.get("lots") or []),
+                )
+        self._universal_grid_halt_seen = current
+
     async def calc_ideal_orders_orchestrator(self):
         """Compute desired orders using Rust orchestrator (JSON API)."""
         self._current_planning_snapshot = None
@@ -18163,6 +18191,7 @@ class Passivbot:
 
         grid_state = None
         grid_state_path = None
+        grid_neutral = False
         if strategy_kind == "universal_grid":
             from universal_grid_state import (
                 fills_for_side,
@@ -18176,6 +18205,13 @@ class Passivbot:
             validate_startup(config if isinstance(config, dict) else {})
             grid_state_path = (config.get("live") or {}).get("universal_grid_state_path")
             grid_state = load_state(grid_state_path)
+            grid_cfg = (((config or {}).get("bot") or {}).get("long") or {}).get(
+                "strategy"
+            ) or {}
+            grid_neutral = (
+                str((grid_cfg.get("universal_grid") or {}).get("direction_mode") or "")
+                == "neutral"
+            )
         for symbol in symbols:
             idx = symbol_to_idx[symbol]
             snap = market_snapshots.get(symbol)
@@ -18231,14 +18267,24 @@ class Passivbot:
                     ),
                 }
                 if grid_state is not None:
-                    payload["grid_ledger"] = ledger_for(grid_state, symbol, pside)
-                    seen = seen_trade_ids(grid_state, symbol)
+                    ledger = ledger_for(
+                        grid_state, symbol, pside, neutral=grid_neutral
+                    )
+                    payload["grid_ledger"] = ledger
+                    seen = seen_trade_ids(
+                        grid_state, symbol, pside, neutral=grid_neutral
+                    )
+                    started_ms = int((ledger or {}).get("started_ms") or 0)
                     manager = getattr(self, "_pnls_manager", None)
                     events = []
                     if manager is not None and hasattr(manager, "get_events"):
                         events = manager.get_events(symbol=symbol)
                     payload["grid_fills"] = fills_for_side(
-                        events, symbol=symbol, pside=pside, seen=seen
+                        events,
+                        symbol=symbol,
+                        pside=pside,
+                        seen=seen,
+                        started_ms=started_ms,
                     )
                     payload["grid_open_orders"] = open_orders_for_side(
                         self.open_orders.get(symbol, []), pside
@@ -18342,9 +18388,15 @@ class Passivbot:
             if grid_state is not None and grid_state_path and len(symbols) == 1:
                 from universal_grid_state import save_state, store_ledgers
 
-                wakeup = store_ledgers(grid_state, symbols[0], out.get("grid_sides") or [])
+                wakeup = store_ledgers(
+                    grid_state,
+                    symbols[0],
+                    out.get("grid_sides") or [],
+                    neutral=grid_neutral,
+                )
                 save_state(grid_state_path, grid_state)
                 self._universal_grid_wakeup_ms = wakeup
+                self._log_universal_grid_halts(out.get("grid_sides") or [])
             diagnostics = out["diagnostics"]
             self._order_churn_risk_active_pairs = (
                 reconciler.order_churn_risk_active_pairs_from_rust_output(

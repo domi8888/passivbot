@@ -661,7 +661,7 @@ const UNIVERSAL_GRID_PARAM_SEEDS: &[NestedParamSeed] = &[
     NestedParamSeed { name: "max_notional", path: &["max_notional"], long_default: 0.0, short_default: 0.0, long_bounds: &[0.0, 0.0, 1.0e12], short_bounds: &[0.0, 0.0, 1.0e12] },
     NestedParamSeed { name: "stop_loss_down_value", path: &["stop_loss_down_value"], long_default: 0.0, short_default: 0.0, long_bounds: &[0.0, 0.0, 1.0e9], short_bounds: &[0.0, 0.0, 1.0e9] },
     NestedParamSeed { name: "stop_loss_up_value", path: &["stop_loss_up_value"], long_default: 0.0, short_default: 0.0, long_bounds: &[0.0, 0.0, 1.0e9], short_bounds: &[0.0, 0.0, 1.0e9] },
-    NestedParamSeed { name: "take_profit_pct", path: &["take_profit_pct"], long_default: 0.0, short_default: 0.0, long_bounds: &[0.0, 0.0, 10.0], short_bounds: &[0.0, 0.0, 10.0] },
+    NestedParamSeed { name: "take_profit_pct", path: &["take_profit_pct"], long_default: 0.0, short_default: 0.0, long_bounds: &[0.0, 0.0, 1.0], short_bounds: &[0.0, 0.0, 1.0] },
     NestedParamSeed { name: "stop_loss_pct", path: &["stop_loss_pct"], long_default: 0.0, short_default: 0.0, long_bounds: &[0.0, 0.0, 1.0], short_bounds: &[0.0, 0.0, 1.0] },
     NestedParamSeed { name: "timeout_seconds", path: &["timeout_seconds"], long_default: 0.0, short_default: 0.0, long_bounds: &[0.0, 0.0, 1.0e8], short_bounds: &[0.0, 0.0, 1.0e8] },
     NestedParamSeed { name: "carried_tp_price", path: &["carried_tp_price"], long_default: 0.0, short_default: 0.0, long_bounds: &[0.0, 0.0, 1.0e9], short_bounds: &[0.0, 0.0, 1.0e9] },

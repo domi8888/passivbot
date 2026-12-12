@@ -8,7 +8,15 @@ from live.reconciler import (
     _validate_rust_order_family_for_submitted_strategy,
 )
 from passivbot_exceptions import FatalBotException
-from universal_grid_state import load_state, save_state, store_ledgers, validate_startup
+from universal_grid_state import (
+    fills_for_side,
+    ledger_for,
+    load_state,
+    save_state,
+    seen_trade_ids,
+    store_ledgers,
+    validate_startup,
+)
 
 
 EXAMPLE = (
@@ -106,3 +114,84 @@ def test_state_roundtrip_is_atomic_and_keeps_wakeup(tmp_path):
     assert wakeup == 1_700_000_000_000
     assert loaded["sides"]["BTC/USDC:USDC:long"]["anchor"] == 100.0
     assert not path.with_suffix(path.suffix + ".tmp").exists()
+
+
+class _Fill:
+    def __init__(self, trade_id, timestamp, price=100.0, qty=1.0, pside="long", side="buy"):
+        self.id = trade_id
+        self.timestamp = timestamp
+        self.price = price
+        self.qty = qty
+        self.symbol = "BTC/USDC:USDC"
+        self.position_side = pside
+        self.side = side
+        self.pb_order_type = "entry_universal_grid_long"
+
+
+def test_fills_before_instance_start_are_not_fed_to_the_grid():
+    events = [
+        _Fill("history", 1_000),
+        _Fill("after-start", 5_000),
+    ]
+    fills = fills_for_side(
+        events,
+        symbol="BTC/USDC:USDC",
+        pside="long",
+        seen=set(),
+        started_ms=5_000,
+    )
+    assert [fill["trade_id"] for fill in fills] == ["after-start"]
+
+
+def test_neutral_mode_keeps_one_shared_ledger():
+    state = {"sides": {}}
+    store_ledgers(
+        state,
+        "BTC/USDC:USDC",
+        [
+            {"pside": "long", "ledger": {"anchor": 100.0, "seen_trade_ids": ["t1"]}},
+            {"pside": "short", "ledger": {"anchor": 100.0, "seen_trade_ids": ["t1"]}},
+        ],
+        neutral=True,
+    )
+    assert list(state["sides"]) == ["BTC/USDC:USDC:neutral"]
+    for pside in ("long", "short"):
+        ledger = ledger_for(state, "BTC/USDC:USDC", pside, neutral=True)
+        assert ledger is not None and ledger["anchor"] == 100.0
+        assert seen_trade_ids(state, "BTC/USDC:USDC", pside, neutral=True) == {"t1"}
+
+
+def test_startup_rejects_neutral_with_different_side_params():
+    config = _example()
+    config["live"]["approved_coins"] = {
+        "long": ["BTC/USDC:USDC"],
+        "short": ["BTC/USDC:USDC"],
+    }
+    for side in ("long", "short"):
+        config["bot"][side]["strategy"]["universal_grid"]["direction_mode"] = "neutral"
+    config["bot"]["short"]["strategy"]["universal_grid"]["spacing_value"] = 99
+    with pytest.raises(ValueError, match="identical"):
+        validate_startup(config)
+
+
+def test_startup_rejects_neutral_with_one_side_disabled():
+    config = _example()
+    config["live"]["approved_coins"] = {"long": ["BTC/USDC:USDC"], "short": []}
+    for side in ("long", "short"):
+        config["bot"][side]["strategy"]["universal_grid"]["direction_mode"] = "neutral"
+    with pytest.raises(ValueError, match="approved_coins.short"):
+        validate_startup(config)
+
+
+def test_startup_rejects_relative_state_path():
+    config = _example()
+    config["live"]["universal_grid_state_path"] = "state/universal_grid.json"
+    with pytest.raises(ValueError, match="absolute"):
+        validate_startup(config)
+
+
+def test_startup_sees_coin_override_re_enabling_hsl():
+    config = _example()
+    config["coin_overrides"] = {"BTC": {"bot": {"long": {"hsl": {"enabled": True}}}}}
+    with pytest.raises(ValueError, match="hsl.enabled"):
+        validate_startup(config)

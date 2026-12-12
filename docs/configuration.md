@@ -424,7 +424,9 @@ See [docs/forager.md](forager.md) for a full description of motivation, ranking 
   For `trailing_martingale`, the sizing fraction is
   `bot.<side>.strategy.trailing_martingale.entry.initial_qty_pct`; for `trailing_grid_v7`, it is
   `bot.<side>.strategy.trailing_grid_v7.entry.initial_qty_pct`; for `ema_anchor`, it is
-  `bot.<side>.strategy.ema_anchor.base_qty_pct`.
+  `bot.<side>.strategy.ema_anchor.base_qty_pct`; `universal_grid` has no meaningful sizing
+  fraction (it sizes per grid level), so this filter must be off for that kind — startup
+  rejects the combination.
   - Example: If the exchange's effective minimum cost for a coin is `$5`, but the bot wants to make an order of `$2`, disallow that coin.
 - **forced_mode_long**, **forced_mode_short**: Force all coins long/short to a given mode.
   - Choices: `[m (manual), gs (graceful_stop), p (panic), t (take_profit_only)]`.

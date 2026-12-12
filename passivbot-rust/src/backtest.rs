@@ -631,6 +631,9 @@ pub struct Backtest<'a> {
     grid_ledger_short: Vec<Option<crate::strategies::universal_grid::GridLedger>>,
     grid_fills_long: Vec<Vec<crate::strategies::universal_grid::GridFill>>,
     grid_fills_short: Vec<Vec<crate::strategies::universal_grid::GridFill>>,
+    /// Monotonic counter so two same-price fills in one bar cannot collide on
+    /// trade id and be dropped as duplicates.
+    grid_fill_seq: u64,
     grid_open_long: Vec<Vec<crate::strategies::universal_grid::GridOpenOrder>>,
     grid_open_short: Vec<Vec<crate::strategies::universal_grid::GridOpenOrder>>,
     orchestrator_workspace: orchestrator::OrchestratorWorkspace,
@@ -2226,6 +2229,7 @@ impl<'a> Backtest<'a> {
             grid_ledger_short: vec![None; n_coins],
             grid_fills_long: vec![Vec::new(); n_coins],
             grid_fills_short: vec![Vec::new(); n_coins],
+            grid_fill_seq: 0,
             grid_open_long: vec![Vec::new(); n_coins],
             grid_open_short: vec![Vec::new(); n_coins],
             orchestrator_workspace: orchestrator::OrchestratorWorkspace::default(),
@@ -3126,11 +3130,13 @@ impl<'a> Backtest<'a> {
         if self.strategy_kind != crate::strategies::StrategyKind::UniversalGrid {
             return;
         }
+        self.grid_fill_seq = self.grid_fill_seq.saturating_add(1);
         let fill = crate::strategies::universal_grid::GridFill {
             trade_id: format!(
-                "{k}:{idx}:{}:{:.8}:{is_entry}",
+                "{k}:{idx}:{}:{:.8}:{is_entry}:{}",
                 if is_long { "long" } else { "short" },
-                price
+                price,
+                self.grid_fill_seq
             ),
             timestamp_ms: self.first_timestamp_ms + (k as u64) * self.interval_ms,
             price,
@@ -6012,6 +6018,154 @@ mod tests {
         assert!(same_candle_entries
             .iter()
             .all(|fill| fill.timestamp_ms == 60_000));
+    }
+
+    #[test]
+    fn universal_grid_backtest_smoke_places_fills_and_takes_profit() {
+        let hlcvs = Array3::from_shape_vec(
+            (8, 1, 4),
+            vec![
+                100.0, 100.0, 100.0, 1.0, //
+                100.0, 100.0, 100.0, 1.0, //
+                100.0, 100.0, 100.0, 1.0, //
+                100.0, 89.0, 90.0, 1.0, //
+                101.0, 90.0, 100.0, 1.0, //
+                100.0, 100.0, 100.0, 1.0, //
+                100.0, 100.0, 100.0, 1.0, //
+                100.0, 100.0, 100.0, 1.0,
+            ],
+        )
+        .unwrap();
+        let btc_usd_prices = Array1::from_vec(vec![20_000.0; 8]);
+
+        let mut bp_pair = BotParamsPair::default();
+        bp_pair.long.n_positions = 1;
+        bp_pair.long.total_wallet_exposure_limit = 1.0;
+        bp_pair.long.wallet_exposure_limit = 1.0;
+        bp_pair.long.risk_entry_cooldown_minutes = 0.0;
+        bp_pair.short.n_positions = 0;
+        bp_pair.short.total_wallet_exposure_limit = 0.0;
+        bp_pair.short.wallet_exposure_limit = 0.0;
+
+        let params = serde_json::json!({
+            "direction_mode": "long",
+            "levels_down": 5,
+            "levels_up": 0,
+            "anchor_mode": "manual",
+            "manual_anchor_price": 100,
+            "spacing_type": "fixed_price",
+            "spacing_value": 1,
+            "qty_rule": "fixed_quantity",
+            "qty_value": 0.1,
+            "qty_multiplier": 1,
+            "tp_grids": 1,
+            "max_active_tp": 1,
+            "tp_cooldown_seconds": 60,
+            "max_active_entries": 3,
+            "cooldown_seconds": 300,
+            "reject_backoff_seconds": 1,
+            "move_mode": "fixed",
+            "move_trigger_grids": 0,
+            "max_position_qty": 0,
+            "max_notional": 0,
+            "stop_type": "none",
+            "stop_loss_down_value": 0,
+            "stop_loss_up_value": 0,
+            "take_profit_pct": 0,
+            "stop_loss_pct": 0,
+            "timeout_seconds": 0,
+            "carried_mode": "none",
+            "carried_tp_price": 0,
+            "fee_rate": 0
+        });
+        let strategy_params = StrategyParamsPairValue {
+            long: params.clone(),
+            short: params,
+        };
+        let backtest_params = BacktestParams {
+            starting_balance: 1_000.0,
+            maker_fee: 0.0,
+            taker_fee: 0.00055,
+            coins: vec!["TEST".to_string()],
+            active_coin_indices: None,
+            first_timestamp_ms: 0,
+            requested_start_timestamp_ms: 0,
+            first_valid_indices: vec![0],
+            last_valid_indices: vec![7],
+            warmup_minutes: vec![0],
+            trade_start_indices: vec![0],
+            global_warmup_bars: 0,
+            btc_collateral_cap: 0.0,
+            btc_collateral_ltv_cap: None,
+            metrics_only: false,
+            hsl_detailed_report: false,
+            skip_btc_analysis: true,
+            filter_by_min_effective_cost: false,
+            dynamic_wel_by_tradability: false,
+            hedge_mode: true,
+            max_realized_loss_pct: 1.0,
+            pnls_max_lookback_days: 30.0,
+            liquidation_threshold: 0.05,
+            equity_hard_stop_loss: EquityHardStopLossConfig::default(),
+            market_orders_allowed: false,
+            market_order_near_touch_threshold: 0.001,
+            market_order_slippage_pct: 0.0005,
+            limit_order_fill_buffer_pct: 0.0,
+            forager_score_hysteresis_pct: 0.0,
+            candle_interval_minutes: 1,
+        };
+        let exchange = ExchangeParams {
+            qty_step: 0.01,
+            price_step: 0.01,
+            min_qty: 0.0,
+            min_cost: 0.0,
+            c_mult: 1.0,
+            maker_fee: 0.0,
+            taker_fee: 0.00055,
+        };
+
+        let mut bt = Backtest::new_with_strategy_params(
+            hlcvs.view(),
+            btc_usd_prices.view(),
+            crate::strategies::StrategyKind::UniversalGrid,
+            vec![bp_pair],
+            vec![strategy_params],
+            vec![exchange],
+            &backtest_params,
+        );
+        let (run_fills, _equities) = bt.run().expect("universal grid backtest must run");
+
+        let ledger = bt.grid_ledger_long[0]
+            .as_ref()
+            .expect("grid ledger must be written back");
+        assert_eq!(
+            ledger.phase,
+            crate::strategies::universal_grid::GridPhase::Running,
+            "the grid must not halt on a plain gap fill"
+        );
+        assert!(
+            ledger.realized_pnl > 0.0,
+            "a take-profit must realize positive pnl, got {}",
+            ledger.realized_pnl
+        );
+        assert!(!ledger.lots.is_empty(), "two lots must still be open");
+        let entry_prices: Vec<f64> = run_fills
+            .iter()
+            .filter(|fill| fill.index == 3 && fill.fill_qty > 0.0)
+            .map(|fill| fill.fill_price)
+            .collect();
+        for expected in [99.0, 98.0, 97.0] {
+            assert!(
+                entry_prices.iter().any(|price| (price - expected).abs() < 1e-9),
+                "expected an entry fill at {expected}, got {entry_prices:?}"
+            );
+        }
+        assert!(
+            run_fills
+                .iter()
+                .any(|fill| fill.index == 4 && fill.fill_qty < 0.0),
+            "the first take-profit must fill on the rebound"
+        );
     }
 
     #[test]

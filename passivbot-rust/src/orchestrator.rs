@@ -3023,6 +3023,29 @@ mod core {
                             symbol_idx: symbol.symbol_idx,
                             details,
                         })?;
+                    // Grid validation depends on venue tick/lot/min-cost rules and
+                    // cannot run at parse time. Reject a bad grid here instead of
+                    // letting the kernel swallow the error and trade nothing.
+                    let anchor = match grid_params.anchor_mode {
+                        crate::strategies::universal_grid::AnchorMode::Manual => {
+                            Some(grid_params.manual_anchor_price)
+                        }
+                        crate::strategies::universal_grid::AnchorMode::AutoMid => {
+                            crate::strategies::universal_grid::reference_price(&symbol.order_book)
+                        }
+                    };
+                    if let Some(anchor) = anchor {
+                        crate::strategies::universal_grid::validate_lines(
+                            grid_params,
+                            &symbol.exchange,
+                            anchor,
+                            input.balance,
+                        )
+                        .map_err(|details| OrchestratorError::InvalidStrategyParams {
+                            symbol_idx: symbol.symbol_idx,
+                            details,
+                        })?;
+                    }
                 }
             }
         }
@@ -5278,6 +5301,86 @@ mod core {
                 matches!(result, Err(OrchestratorError::InvalidStrategyParams { .. })),
                 "expected invalid universal_grid lines to be rejected, got {result:?}"
             );
+        }
+
+        #[test]
+        fn universal_grid_outputs_side_ledger_and_grid_orders() {
+            let mut global = make_basic_global();
+            global.strategy_kind = StrategyKind::UniversalGrid;
+            global.global_bot_params.long.n_positions = 1;
+            global.global_bot_params.long.total_wallet_exposure_limit = 1.0;
+            global.global_bot_params.short.n_positions = 0;
+            global.global_bot_params.short.total_wallet_exposure_limit = 0.0;
+
+            let params = serde_json::json!({
+                "direction_mode": "long",
+                "levels_down": 3,
+                "levels_up": 0,
+                "anchor_mode": "manual",
+                "manual_anchor_price": 100,
+                "spacing_type": "fixed_price",
+                "spacing_value": 1,
+                "qty_rule": "fixed_quantity",
+                "qty_value": 0.2,
+                "qty_multiplier": 1,
+                "tp_grids": 1,
+                "max_active_tp": 1,
+                "tp_cooldown_seconds": 0,
+                "max_active_entries": 2,
+                "cooldown_seconds": 0,
+                "reject_backoff_seconds": 1,
+                "move_mode": "fixed",
+                "move_trigger_grids": 0,
+                "max_position_qty": 0,
+                "max_notional": 0,
+                "stop_type": "none",
+                "stop_loss_down_value": 0,
+                "stop_loss_up_value": 0,
+                "take_profit_pct": 0,
+                "stop_loss_pct": 0,
+                "timeout_seconds": 0,
+                "carried_mode": "none",
+                "carried_tp_price": 0,
+                "fee_rate": 0
+            });
+            let parsed: crate::strategies::StrategyParams =
+                crate::strategies::parse_strategy_params(
+                    StrategyKind::UniversalGrid,
+                    StrategySide::Long,
+                    Some(&params),
+                    &BotParams::default(),
+                )
+                .expect("params parse");
+            let mut symbol = make_basic_symbol(0);
+            symbol.forager_m1 = Some(EmaTimeframeBundle::default());
+            for side in [&mut symbol.long, &mut symbol.short] {
+                side.strategy_params = Some(params.clone());
+                side.parsed_strategy_params = Some(parsed);
+            }
+            let input = OrchestratorInput {
+                timestamp_ms: 0,
+                balance: 10_000.0,
+                balance_raw: 10_000.0,
+                global,
+                symbols: vec![symbol],
+                peek_hints: None,
+                forager_hysteresis: None,
+            };
+            let result = super::compute_ideal_orders(&input).expect("valid universal grid");
+            assert_eq!(result.grid_sides.len(), 1);
+            let side = &result.grid_sides[0];
+            assert_eq!(side.pside, PositionSide::Long);
+            assert!((side.ledger.anchor - 100.0).abs() < 1e-9);
+            assert!((side.ledger.spacing - 1.0).abs() < 1e-9);
+            let mut entry_prices: Vec<f64> = result
+                .orders
+                .iter()
+                .filter(|order| order.order_type == OrderType::EntryUniversalGridLong)
+                .map(|order| order.price)
+                .collect();
+            entry_prices.sort_by(|a, b| b.partial_cmp(a).unwrap());
+            assert_eq!(entry_prices, vec![99.0, 98.0]);
+            assert!(side.next_wakeup_ms.is_none() || side.next_wakeup_ms.unwrap() > 0);
         }
 
         #[test]

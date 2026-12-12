@@ -6,10 +6,88 @@ open-order snapshot, and writes the returned ledger back with an atomic rename.
 
 from __future__ import annotations
 
+import copy
 import json
+import logging
 import os
 from pathlib import Path
 from typing import Any, Iterable, Optional
+
+
+def _deep_merge(base: dict, patch: dict) -> None:
+    for key, value in patch.items():
+        if isinstance(value, dict) and isinstance(base.get(key), dict):
+            _deep_merge(base[key], value)
+        else:
+            base[key] = copy.deepcopy(value)
+
+
+def _effective_side_config(config: dict, coin: str, side: str) -> dict:
+    """bot.<side> with this coin's overrides folded in, mirroring the runtime."""
+    base = copy.deepcopy(((config.get("bot") or {}).get(side)) or {})
+    overrides = config.get("coin_overrides") or {}
+    if not isinstance(overrides, dict):
+        return base
+    patch = None
+    for key in (coin, coin.split("/")[0].split(":")[0]):
+        candidate = overrides.get(key)
+        if isinstance(candidate, dict):
+            patch = (candidate.get("bot") or {}).get(side)
+            break
+    if isinstance(patch, dict):
+        _deep_merge(base, patch)
+    return base
+
+
+def _approved_symbols(config: dict) -> list[str]:
+    approved = (config.get("live") or {}).get("approved_coins") or {}
+    symbols: list[str] = []
+    if isinstance(approved, dict):
+        for side_symbols in approved.values():
+            if isinstance(side_symbols, list):
+                symbols.extend(str(symbol) for symbol in side_symbols)
+    return symbols
+
+
+def _approved_for_side(config: dict, side: str) -> list[str]:
+    approved = (config.get("live") or {}).get("approved_coins") or {}
+    if not isinstance(approved, dict):
+        return []
+    values = approved.get(side) or []
+    return [str(symbol) for symbol in values] if isinstance(values, list) else []
+
+
+def _effective_cooldown_problems(side_cfg: dict, side: str) -> list[str]:
+    """Reject any entry-cooldown knob the reconciler would treat as positive.
+
+    The reconciler judges the cooldown by its effective duration, which is
+    max(base, floor) plus adaptive modifiers. Checking only the base duration
+    lets a cloned config with a floor or weights start and then trip the
+    validator on every entry batch.
+    """
+    cooldown = side_cfg.get("entry_cooldown") or {}
+    if not isinstance(cooldown, dict):
+        return [f"bot.{side}.entry_cooldown must be an object"]
+    problems: list[str] = []
+    for key in ("base_duration_minutes", "min_duration_minutes"):
+        try:
+            value = float(cooldown.get(key) or 0.0)
+        except (TypeError, ValueError):
+            problems.append(f"bot.{side}.entry_cooldown.{key} must be 0")
+            continue
+        if value != 0.0:
+            problems.append(f"bot.{side}.entry_cooldown.{key} must be 0")
+    weights = cooldown.get("weights_minutes") or {}
+    if isinstance(weights, dict):
+        for name, raw in weights.items():
+            try:
+                value = float(raw or 0.0)
+            except (TypeError, ValueError):
+                problems.append(f"bot.{side}.entry_cooldown.weights_minutes.{name} must be 0")
+                continue
+            if value != 0.0:
+                problems.append(f"bot.{side}.entry_cooldown.weights_minutes.{name} must be 0")
+    return problems
 
 
 def validate_startup(config: dict) -> None:
@@ -35,17 +113,16 @@ def validate_startup(config: dict) -> None:
     state_path = live.get("universal_grid_state_path")
     if not isinstance(state_path, str) or not state_path.strip():
         problems.append("live.universal_grid_state_path is required")
-    approved = live.get("approved_coins") or {}
-    symbols = []
-    if isinstance(approved, dict):
-        for side_symbols in approved.values():
-            if isinstance(side_symbols, list):
-                symbols.extend(side_symbols)
+    elif not os.path.isabs(state_path):
+        problems.append("live.universal_grid_state_path must be absolute")
+    symbols = _approved_symbols(config)
     if len(set(symbols)) != 1:
         problems.append("universal_grid v1 requires exactly one approved symbol")
+    coin = symbols[0] if symbols else ""
     bot = config.get("bot") or {}
+    grids: dict[str, dict] = {}
     for side in ("long", "short"):
-        side_cfg = bot.get(side) or {}
+        side_cfg = _effective_side_config(config, coin, side)
         if (side_cfg.get("hsl") or {}).get("enabled") is True:
             problems.append(f"bot.{side}.hsl.enabled must be false")
         if (side_cfg.get("unstuck") or {}).get("enabled") is True:
@@ -53,13 +130,22 @@ def validate_startup(config: dict) -> None:
         risk = side_cfg.get("risk") or {}
         if risk.get("total_exposure_enforcer_enabled") is True:
             problems.append(f"bot.{side}.risk.total_exposure_enforcer_enabled must be false")
-        cooldown = (side_cfg.get("entry_cooldown") or {}).get("base_duration_minutes", 0.0)
-        try:
-            if float(cooldown or 0.0) != 0.0:
-                problems.append(f"bot.{side}.entry_cooldown.base_duration_minutes must be 0")
-        except (TypeError, ValueError):
-            problems.append(f"bot.{side}.entry_cooldown.base_duration_minutes must be 0")
-        grid = ((side_cfg.get("strategy") or {}).get("universal_grid") or {})
+        for key in ("entry_price_min", "entry_price_max"):
+            try:
+                band = float(risk.get(key) or 0.0)
+            except (TypeError, ValueError):
+                band = 0.0
+            if band > 0.0:
+                # The orchestrator skips the price band for this kind, so a
+                # cloned config would otherwise be silently ignored.
+                problems.append(
+                    f"bot.{side}.risk.{key} must be 0 (universal_grid ignores the price band)"
+                )
+        problems.extend(_effective_cooldown_problems(side_cfg, side))
+        grid = (side_cfg.get("strategy") or {}).get("universal_grid") or {}
+        if not isinstance(grid, dict):
+            grid = {}
+        grids[side] = grid
         mode = grid.get("direction_mode")
         if mode not in {"long", "short", "neutral"}:
             problems.append(f"bot.{side}.strategy.universal_grid.direction_mode must be long, short, or neutral")
@@ -73,14 +159,20 @@ def validate_startup(config: dict) -> None:
                 price = 0.0
             if price <= 0.0:
                 problems.append(f"bot.{side}.strategy.universal_grid.carried_tp_price must be > 0")
-    long_mode = (((bot.get("long") or {}).get("strategy") or {}).get("universal_grid") or {}).get(
-        "direction_mode"
-    )
-    short_mode = (((bot.get("short") or {}).get("strategy") or {}).get("universal_grid") or {}).get(
-        "direction_mode"
-    )
+    long_mode = grids["long"].get("direction_mode")
+    short_mode = grids["short"].get("direction_mode")
     if long_mode != short_mode:
         problems.append("long and short universal_grid direction_mode must match")
+    if long_mode == "neutral":
+        # Both per-side calls must see the same ledger and the same params, and
+        # both sides must be enabled; otherwise the two copies drift apart.
+        for side in ("long", "short"):
+            if coin and coin not in _approved_for_side(config, side):
+                problems.append(f"live.approved_coins.{side} must include {coin} in neutral mode")
+        if grids["long"] != grids["short"]:
+            problems.append(
+                "long and short universal_grid parameters must be identical in neutral mode"
+            )
     if problems:
         raise ValueError("universal_grid startup rejected: " + "; ".join(problems))
 
@@ -107,23 +199,27 @@ def save_state(path: str | Path, payload: dict[str, Any]) -> None:
     os.replace(temporary, file_path)
 
 
-def side_key(symbol: str, pside: str) -> str:
+def side_key(symbol: str, pside: str, *, neutral: bool = False) -> str:
+    """Ledger key. Neutral keeps one shared ledger; two copies would drift
+    whenever one side is skipped (panic, manual mode, disabled side)."""
+    if neutral:
+        return f"{symbol}:neutral"
     return f"{symbol}:{pside}"
 
 
-def ledger_for(state: dict[str, Any], symbol: str, pside: str) -> Optional[dict]:
+def ledger_for(
+    state: dict[str, Any], symbol: str, pside: str, *, neutral: bool = False
+) -> Optional[dict]:
     sides = state.get("sides") or {}
-    value = sides.get(side_key(symbol, pside))
+    value = sides.get(side_key(symbol, pside, neutral=neutral))
     return value if isinstance(value, dict) else None
 
 
-def seen_trade_ids(state: dict[str, Any], symbol: str) -> set[str]:
-    found: set[str] = set()
-    for pside in ("long", "short"):
-        ledger = ledger_for(state, symbol, pside) or {}
-        for trade_id in ledger.get("seen_trade_ids") or []:
-            found.add(str(trade_id))
-    return found
+def seen_trade_ids(
+    state: dict[str, Any], symbol: str, pside: str, *, neutral: bool = False
+) -> set[str]:
+    ledger = ledger_for(state, symbol, pside, neutral=neutral) or {}
+    return {str(trade_id) for trade_id in ledger.get("seen_trade_ids") or []}
 
 
 def fills_for_side(
@@ -132,6 +228,7 @@ def fills_for_side(
     symbol: str,
     pside: str,
     seen: set[str],
+    started_ms: int = 0,
 ) -> list[dict]:
     fills = []
     for event in events:
@@ -155,6 +252,10 @@ def fills_for_side(
         except (TypeError, ValueError):
             continue
         if qty <= 0.0 or price <= 0.0:
+            continue
+        if started_ms > 0 and timestamp < started_ms:
+            # Fills before this instance started belong to the carried position,
+            # not to the grid; replaying them would double-count.
             continue
         fills.append(
             {
@@ -187,10 +288,17 @@ def open_orders_for_side(orders: Iterable[dict], pside: str) -> list[dict]:
     return snapshot
 
 
-def store_ledgers(state: dict[str, Any], symbol: str, grid_sides: Iterable[dict]) -> Optional[int]:
+def store_ledgers(
+    state: dict[str, Any],
+    symbol: str,
+    grid_sides: Iterable[dict],
+    *,
+    neutral: bool = False,
+) -> Optional[int]:
     """Write returned ledgers. Returns the soonest future wakeup, if any."""
     wakeup: Optional[int] = None
     sides = state.setdefault("sides", {})
+    written: dict[str, dict] = {}
     for item in grid_sides:
         if not isinstance(item, dict):
             continue
@@ -198,7 +306,18 @@ def store_ledgers(state: dict[str, Any], symbol: str, grid_sides: Iterable[dict]
         ledger = item.get("ledger")
         if pside not in {"long", "short"} or not isinstance(ledger, dict):
             continue
-        sides[side_key(symbol, pside)] = ledger
+        key = side_key(symbol, pside, neutral=neutral)
+        if neutral and key in written:
+            # Both calls receive the same ledger and must return the same one;
+            # divergence means the two sides saw different inputs.
+            if written[key] != ledger:
+                logging.warning(
+                    "[universal_grid] %s side ledgers diverged in neutral mode; keeping the first",
+                    symbol,
+                )
+            continue
+        written[key] = ledger
+        sides[key] = ledger
         candidate = item.get("next_wakeup_ms")
         if isinstance(candidate, int) and candidate > 0:
             wakeup = candidate if wakeup is None else min(wakeup, candidate)

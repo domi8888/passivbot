@@ -6,6 +6,34 @@ since the latest release tag; these features may already be available when insta
 
 ## Unreleased
 
+- Add `universal_grid`, a fourth Rust strategy kind: passive per-symbol grid with a
+  per-lot ledger, frozen take-profit prices, entry/TP rate gates, optional anchor moves,
+  and `long`/`short`/`neutral` direction modes. The optimizer rejects this kind. See
+  [docs/universal_grid.md](docs/universal_grid.md) for the prerequisite checklist, units,
+  and halted-ledger recovery.
+- Fix `universal_grid` fill attribution: GTC limits that trade through their price (gap
+  fills) and partially filled orders are now credited at the actual fill price instead of
+  being dropped and tripping the position-consistency halt. Entry orders re-advertise only
+  the unfilled remainder, so a partial fill is never re-ordered in full.
+- Fix `universal_grid` carried-position accounting: `single_tp` take-profit partial fills
+  and `close_all` flatten fills now decrement the carried quantity immediately, so the
+  ledger stays in sync with the exchange mid-flight. A ticket that covers both a carried
+  take-profit and grid lots reduces the lots by its remainder instead of being skipped.
+- Fix `universal_grid` terminal states: a halted ledger still honors `close_all` exit
+  triggers, `stopped` is reached only after every intent is terminal, and a stopped ledger
+  holding a live position halts loudly instead of going silent. An opposite-side position
+  in single-side mode also halts instead of being ignored.
+- Fix `universal_grid` startup validation: bad grid lines are rejected by the orchestrator
+  (loud `InvalidStrategyParams`) instead of being swallowed into an empty order set; the
+  Python startup check now also rejects nonzero `min_duration_minutes` / adaptive cooldown
+  weights, relative state paths, and per-coin overrides that re-enable HSL/unstuck/TWEL or
+  the entry cooldown.
+- Fix `universal_grid` fill replay: fills older than the instance start are ignored, and
+  evicted trade ids advance a timestamp floor so a bounded seen-set can never re-apply a
+  historical fill.
+- `neutral` `universal_grid` now keeps one shared ledger and requires identical side
+  parameters, so the two per-side calls cannot drift apart.
+
 - Monitor fill payloads now carry `fee_source`/`fee_quality` alongside `fee`, so downstream
   consumers can tell a genuinely reported zero fee apart from a missing one (previously both
   were written as a bare `0.0`).
