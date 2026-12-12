@@ -1851,4 +1851,248 @@ mod tests {
         assert_eq!(update.ledger.phase, GridPhase::Halted);
         assert_eq!(update.ledger.halt_reason, "position_mismatch");
     }
+
+    // --- Regression tests for review P1 findings (added before the fix; these
+    // encode the desired contract and are expected to fail on the old code). ---
+
+    #[test]
+    fn price_improved_entry_fill_is_credited_and_spawns_lot() {
+        // GTC entry at 99 crosses the book after placement and fills at 90.1.
+        // Spec section 12: the fill price is recorded into the lot.
+        let params = long_params();
+        let started = drive(&params, GridLedger::default(), 0, 100.0, 100.2, 0.0, &[], &[], true);
+        let fills = vec![GridFill {
+            trade_id: "improved-entry".into(),
+            timestamp_ms: 1_000,
+            price: 90.1,
+            qty: 1.0,
+            is_entry: true,
+            book_side: BookSide::Long,
+        }];
+        let open = vec![
+            GridOpenOrder { price: 98.0, qty: 1.0, is_entry: true, book_side: BookSide::Long },
+            GridOpenOrder { price: 97.0, qty: 1.0, is_entry: true, book_side: BookSide::Long },
+        ];
+        let update = drive(&params, started.ledger, 1_000, 90.0, 90.2, 1.0, &fills, &open, true);
+        assert_eq!(update.ledger.phase, GridPhase::Running);
+        assert_eq!(update.ledger.lots.len(), 1);
+        assert!((update.ledger.lots[0].entry_price - 90.1).abs() < 1e-9);
+        assert!((update.ledger.lots[0].qty - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn price_improved_take_profit_fill_reduces_lot_without_halting() {
+        // TP limit at 100 is already crossed when submitted and fills at 105.
+        let params = long_params();
+        let started = drive(&params, GridLedger::default(), 0, 100.0, 100.2, 0.0, &[], &[], true);
+        let entry_fill = vec![GridFill {
+            trade_id: "e1".into(),
+            timestamp_ms: 1_000,
+            price: 99.0,
+            qty: 1.0,
+            is_entry: true,
+            book_side: BookSide::Long,
+        }];
+        let filled = drive(&params, started.ledger, 20_000, 100.0, 100.2, 1.0, &entry_fill, &[], true);
+        assert_eq!(filled.ledger.lots.len(), 1);
+        assert!((filled.ledger.lots[0].tp_price - 100.0).abs() < 1e-9);
+        let tp_fill = vec![GridFill {
+            trade_id: "tp-improved".into(),
+            timestamp_ms: 40_000,
+            price: 105.0,
+            qty: 1.0,
+            is_entry: false,
+            book_side: BookSide::Long,
+        }];
+        let closed = drive(&params, filled.ledger, 40_000, 104.0, 104.2, 0.0, &tp_fill, &[], true);
+        assert_eq!(closed.ledger.phase, GridPhase::Running);
+        assert!(closed.ledger.lots.is_empty());
+    }
+
+    #[test]
+    fn carried_partial_take_profit_fill_updates_carried_qty() {
+        let mut params = long_params();
+        params.carried_mode = CarriedMode::SingleTp;
+        params.carried_tp_price = 110.0;
+        let started = drive(&params, GridLedger::default(), 0, 100.0, 100.2, 2.0, &[], &[], true);
+        assert!((started.ledger.carried_qty - 2.0).abs() < 1e-9);
+        let fill = vec![GridFill {
+            trade_id: "carry-partial".into(),
+            timestamp_ms: 20_000,
+            price: 110.0,
+            qty: 1.0,
+            is_entry: false,
+            book_side: BookSide::Long,
+        }];
+        let open = vec![GridOpenOrder {
+            price: 110.0,
+            qty: 1.0,
+            is_entry: false,
+            book_side: BookSide::Long,
+        }];
+        let update = drive(&params, started.ledger, 20_000, 100.0, 100.2, 1.0, &fill, &open, true);
+        assert_ne!(update.ledger.phase, GridPhase::Halted);
+        assert!((update.ledger.carried_qty - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn closing_flatten_fill_clears_carried_position() {
+        let mut params = long_params();
+        params.carried_mode = CarriedMode::SingleTp;
+        params.carried_tp_price = 110.0;
+        params.timeout_seconds = 10.0;
+        let started = drive(&params, GridLedger::default(), 0, 100.0, 100.2, 2.0, &[], &[], true);
+        let mut resting = opens_from(&started.entries);
+        resting.push(GridOpenOrder {
+            price: 110.0,
+            qty: 2.0,
+            is_entry: false,
+            book_side: BookSide::Long,
+        });
+        let closing = drive(&params, started.ledger, 20_000, 95.0, 95.2, 2.0, &[], &resting, true);
+        assert_eq!(closing.ledger.phase, GridPhase::Closing);
+        let fill = vec![GridFill {
+            trade_id: "flatten".into(),
+            timestamp_ms: 30_000,
+            price: 95.0,
+            qty: 2.0,
+            is_entry: false,
+            book_side: BookSide::Long,
+        }];
+        let done = drive(&params, closing.ledger, 30_000, 95.0, 95.2, 0.0, &fill, &[], true);
+        assert_ne!(done.ledger.phase, GridPhase::Halted);
+        assert!((done.ledger.carried_qty).abs() < 1e-9);
+        assert_eq!(done.ledger.phase, GridPhase::Stopped);
+    }
+
+    #[test]
+    fn partially_filled_entry_outputs_remaining_qty_only() {
+        let params = long_params();
+        let started = drive(&params, GridLedger::default(), 0, 100.0, 100.2, 0.0, &[], &[], true);
+        let fill = vec![GridFill {
+            trade_id: "partial".into(),
+            timestamp_ms: 20_000,
+            price: 99.0,
+            qty: 0.4,
+            is_entry: true,
+            book_side: BookSide::Long,
+        }];
+        let open = vec![
+            GridOpenOrder { price: 99.0, qty: 0.6, is_entry: true, book_side: BookSide::Long },
+            GridOpenOrder { price: 98.0, qty: 1.0, is_entry: true, book_side: BookSide::Long },
+            GridOpenOrder { price: 97.0, qty: 1.0, is_entry: true, book_side: BookSide::Long },
+        ];
+        let update = drive(&params, started.ledger, 20_000, 100.0, 100.2, 0.4, &fill, &open, true);
+        let order = update
+            .entries
+            .iter()
+            .find(|order| (order.price - 99.0).abs() < 1e-9)
+            .expect("entry order at 99 still planned");
+        assert!((order.qty - 0.6).abs() < 1e-9, "expected remaining qty 0.6, got {}", order.qty);
+    }
+
+    #[test]
+    fn halted_still_honors_close_all_exit_triggers() {
+        // Spec section 7: close_all exits remain reachable from the blocked state.
+        let mut params = long_params();
+        params.timeout_seconds = 10.0;
+        let mut ledger = GridLedger::default();
+        ledger.anchor = 100.0;
+        ledger.spacing = 1.0;
+        ledger.started_ms = 0;
+        ledger.equity_snapshot = 10_000.0;
+        ledger.phase = GridPhase::Halted;
+        ledger.halt_reason = "validation".into();
+        ledger.lots = vec![GridLot {
+            id: 1,
+            qty: 1.0,
+            entry_price: 99.0,
+            tp_price: 100.0,
+            generation: 1,
+            level: 1,
+            book_side: BookSide::Long,
+        }];
+        let update = drive(&params, ledger, 20_000, 100.0, 100.2, 1.0, &[], &[], true);
+        assert_eq!(update.ledger.phase, GridPhase::Closing);
+    }
+
+    #[test]
+    fn stopped_with_open_position_is_not_silent() {
+        let params = long_params();
+        let mut ledger = GridLedger::default();
+        ledger.anchor = 100.0;
+        ledger.spacing = 1.0;
+        ledger.equity_snapshot = 10_000.0;
+        ledger.phase = GridPhase::Stopped;
+        let update = drive(&params, ledger, 20_000, 100.0, 100.2, 1.0, &[], &[], true);
+        assert_ne!(update.ledger.phase, GridPhase::Stopped);
+    }
+
+    #[test]
+    fn opposite_side_position_halts_in_none_mode() {
+        // Long mode with carried_mode=none must not silently ignore a short position.
+        let params = long_params();
+        let update = step(
+            &params,
+            &exchange(),
+            &book(100.0, 100.2),
+            10_000.0,
+            0.0,
+            1.0,
+            0,
+            &[],
+            &[],
+            GridLedger::default(),
+            true,
+            BookSide::Long,
+        )
+        .expect("step");
+        assert_eq!(update.ledger.phase, GridPhase::Halted);
+    }
+
+    #[test]
+    fn seen_trade_id_is_never_reapplied_after_cap_eviction() {
+        let params = long_params();
+        let mut ledger = GridLedger::default();
+        let history: Vec<GridFill> = (0..2_049usize)
+            .map(|i| GridFill {
+                trade_id: format!("t{i}"),
+                timestamp_ms: 0,
+                price: 50.0,
+                qty: 1.0,
+                is_entry: true,
+                book_side: BookSide::Long,
+            })
+            .collect();
+        apply_fills(&params, &mut ledger, &history, exchange().price_step);
+        ledger.intents = vec![GridIntent {
+            kind: IntentKind::Entry,
+            level: 1,
+            lot_id: 0,
+            price: 99.0,
+            qty: 1.0,
+            filled_qty: 0.0,
+            fill_notional: 0.0,
+            placed_ms: 0,
+            generation: 1,
+            spacing: 1.0,
+            cancel_requested: false,
+            seen: false,
+            book_side: BookSide::Long,
+            carried: false,
+        }];
+        let replay = vec![GridFill {
+            trade_id: "t0".into(),
+            timestamp_ms: 0,
+            price: 99.0,
+            qty: 1.0,
+            is_entry: true,
+            book_side: BookSide::Long,
+        }];
+        apply_fills(&params, &mut ledger, &replay, exchange().price_step);
+        assert!(
+            ledger.intents[0].filled_qty.abs() < 1e-9,
+            "evicted trade id must never be applied again"
+        );
+    }
 }

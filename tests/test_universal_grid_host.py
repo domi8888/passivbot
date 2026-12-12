@@ -62,6 +62,31 @@ def test_order_family_accepts_grid_close():
     )
 
 
+def test_startup_rejects_min_duration_entry_cooldown():
+    # The reconciler judges entry cooldown by effective minutes (including
+    # min duration), so a nonzero min_duration must be rejected even when
+    # base_duration_minutes is 0.
+    config = _example()
+    for side in ("long", "short"):
+        config["bot"][side]["entry_cooldown"] = {
+            "base_duration_minutes": 0,
+            "min_duration_minutes": 5,
+        }
+    with pytest.raises(ValueError, match="entry_cooldown"):
+        validate_startup(config)
+
+
+def test_startup_rejects_adaptive_entry_cooldown_weights():
+    config = _example()
+    for side in ("long", "short"):
+        config["bot"][side]["entry_cooldown"] = {
+            "base_duration_minutes": 0,
+            "weights_minutes": {"adverse_directionality": 1.0},
+        }
+    with pytest.raises(ValueError, match="entry_cooldown"):
+        validate_startup(config)
+
+
 def test_state_roundtrip_is_atomic_and_keeps_wakeup(tmp_path):
     path = tmp_path / "instance" / "universal_grid_state.json"
     state = {"sides": {}}
