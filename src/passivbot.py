@@ -18037,6 +18037,55 @@ class Passivbot:
         # the halt and log it again on recovery.
         self._universal_grid_halt_seen = seen | current
 
+    def _log_universal_grid_dead_lots(self, grid_sides) -> None:
+        """Surface lots whose take-profit the venue kept refusing.
+
+        After ``TP_REJECT_LIMIT`` consecutive rejections the kernel stops
+        retrying and parks the lot in ``dead_lots``. The position is still open
+        but no TP order exists for it, so nothing in the grid will ever close
+        it — an operator has to. This warning is the only signal that happens.
+        """
+        seen = getattr(self, "_universal_grid_dead_lot_seen", None)
+        if not isinstance(seen, set):
+            seen = set()
+            self._universal_grid_dead_lot_seen = seen
+        current = set()
+        for item in grid_sides or []:
+            if not isinstance(item, dict):
+                continue
+            ledger = item.get("ledger") or {}
+            dead = sorted(
+                int(lot_id)
+                for lot_id in (ledger.get("dead_lots") or [])
+                if isinstance(lot_id, int)
+            )
+            if not dead:
+                continue
+            key = (str(item.get("pside") or ""), tuple(dead))
+            current.add(key)
+            if key in seen:
+                continue
+            strikes = {
+                int(pair[0]): int(pair[1])
+                for pair in (ledger.get("tp_reject_strikes") or [])
+                if isinstance(pair, (list, tuple)) and len(pair) == 2
+            }
+            detail = ", ".join(
+                f"lot {lot_id} ({strikes.get(lot_id, 0)} rejections)"
+                for lot_id in dead
+            )
+            logging.error(
+                "[universal_grid] %s gave up on take-profit for %d lot(s): %s. "
+                "Those positions are still open with no TP order; "
+                "close them manually.",
+                key[0],
+                len(dead),
+                detail,
+            )
+        # Same reasoning as the halt set: a skipped tick reports nothing, and
+        # forgetting the record would repeat the warning on every recovery.
+        self._universal_grid_dead_lot_seen = seen | current
+
     async def calc_ideal_orders_orchestrator(self):
         """Compute desired orders using Rust orchestrator (JSON API)."""
         self._current_planning_snapshot = None
@@ -18405,6 +18454,7 @@ class Passivbot:
                 save_state(grid_state_path, grid_state)
                 self._universal_grid_wakeup_ms = wakeup
                 self._log_universal_grid_halts(out.get("grid_sides") or [])
+                self._log_universal_grid_dead_lots(out.get("grid_sides") or [])
             diagnostics = out["diagnostics"]
             self._order_churn_risk_active_pairs = (
                 reconciler.order_churn_risk_active_pairs_from_rust_output(

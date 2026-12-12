@@ -3013,7 +3013,16 @@ mod core {
         if is_universal_grid {
             if let crate::strategies::StrategyParams::UniversalGrid(grid_params) = &strategy_params {
                 let fresh = side.grid_ledger.as_ref().map(|ledger| ledger.anchor <= 0.0).unwrap_or(true);
-                if fresh {
+                let strategy_side = match pside {
+                    PositionSide::Long => crate::strategies::StrategySide::Long,
+                    PositionSide::Short => crate::strategies::StrategySide::Short,
+                };
+                // Only validate the direction that will actually trade. In long
+                // mode the short subtree produces no orders, so a bad short
+                // parameter (collapsed spacing, negative price) used to abort
+                // the whole strategy with an error the operator could not trace
+                // to an unused side.
+                if fresh && crate::strategies::universal_grid::active_for_side(grid_params, strategy_side) {
                     let (long_qty, short_qty) = match pside {
                         PositionSide::Long => (side.position.size.abs(), symbol.short.position.size.abs()),
                         PositionSide::Short => (symbol.long.position.size.abs(), side.position.size.abs()),
@@ -5387,6 +5396,100 @@ mod core {
                 side.next_wakeup_ms.is_none(),
                 "a fully placed grid with no lots must not ask for a wakeup, got {:?}",
                 side.next_wakeup_ms
+            );
+        }
+
+        #[test]
+        fn universal_grid_preflight_ignores_the_side_that_does_not_trade() {
+            // direction_mode=long means the short subtree emits nothing, but its
+            // grid parameters were still validated on the first tick. A bad
+            // short parameter then aborted the whole symbol with an error the
+            // operator could not trace to a side that never trades.
+            let mut global = make_basic_global();
+            global.strategy_kind = StrategyKind::UniversalGrid;
+            global.global_bot_params.long.n_positions = 1;
+            global.global_bot_params.long.total_wallet_exposure_limit = 1.0;
+            global.global_bot_params.short.n_positions = 1;
+            global.global_bot_params.short.total_wallet_exposure_limit = 1.0;
+
+            let params = |spacing_value: f64| {
+                serde_json::json!({
+                    "direction_mode": "long",
+                    "levels_down": 3,
+                    "levels_up": 0,
+                    "anchor_mode": "manual",
+                    "manual_anchor_price": 100,
+                    "spacing_type": "fixed_price",
+                    "spacing_value": spacing_value,
+                    "qty_rule": "fixed_quantity",
+                    "qty_value": 0.2,
+                    "qty_multiplier": 1,
+                    "tp_grids": 1,
+                    "max_active_tp": 1,
+                    "tp_cooldown_seconds": 0,
+                    "max_active_entries": 2,
+                    "cooldown_seconds": 0,
+                    "reject_backoff_seconds": 1,
+                    "move_mode": "fixed",
+                    "move_trigger_grids": 0,
+                    "max_position_qty": 0,
+                    "max_notional": 0,
+                    "stop_type": "none",
+                    "stop_loss_down_value": 0,
+                    "stop_loss_up_value": 0,
+                    "take_profit_pct": 0,
+                    "stop_loss_pct": 0,
+                    "timeout_seconds": 0,
+                    "carried_mode": "none",
+                    "carried_tp_price": 0,
+                    "fee_rate": 0
+                })
+            };
+            // A spacing below one tick collapses every level onto the same
+            // price. The parser accepts it; only the first-tick grid validation
+            // rejects it, which is exactly the check the gate has to skip.
+            let good: crate::strategies::StrategyParams =
+                crate::strategies::parse_strategy_params(
+                    StrategyKind::UniversalGrid,
+                    StrategySide::Long,
+                    Some(&params(1.0)),
+                    &BotParams::default(),
+                )
+                .expect("valid long params");
+            let bad: crate::strategies::StrategyParams =
+                crate::strategies::parse_strategy_params(
+                    StrategyKind::UniversalGrid,
+                    StrategySide::Long,
+                    Some(&params(0.05)),
+                    &BotParams::default(),
+                )
+                .expect("arithmetic params are valid");
+
+            let mut symbol = make_basic_symbol(0);
+            symbol.forager_m1 = Some(EmaTimeframeBundle::default());
+            symbol.long.strategy_params = Some(params(1.0));
+            symbol.long.parsed_strategy_params = Some(good);
+            symbol.short.strategy_params = Some(params(0.05));
+            symbol.short.parsed_strategy_params = Some(bad);
+            let input = OrchestratorInput {
+                timestamp_ms: 0,
+                balance: 10_000.0,
+                balance_raw: 10_000.0,
+                global,
+                symbols: vec![symbol],
+                peek_hints: None,
+                forager_hysteresis: None,
+            };
+            let result = super::compute_ideal_orders(&input)
+                .expect("an inactive side must not gate the whole strategy");
+            assert_eq!(result.grid_sides.len(), 1);
+            assert_eq!(result.grid_sides[0].pside, PositionSide::Long);
+            assert!(
+                result
+                    .orders
+                    .iter()
+                    .any(|order| order.order_type == OrderType::EntryUniversalGridLong),
+                "the active side must still trade"
             );
         }
 

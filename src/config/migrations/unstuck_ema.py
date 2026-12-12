@@ -61,6 +61,12 @@ def migrate_unstuck_ema_spans(
         for key in ("ema_span_0", "ema_span_1"):
             if key in unstuck:
                 continue
+            # A strategy with no EMA spans at all (universal_grid) has no
+            # default to copy from and nothing reads the key, so leave it
+            # absent. Indexing the defaults unconditionally crashed the load of
+            # any such config that omitted the spans.
+            if key not in defaults[side]:
+                continue
             # Missing strategy leaves have always been populated from strategy defaults.
             value = deepcopy(strategy.get(key, defaults[side][key]))
             value = _migrate_inactive_zero_span(

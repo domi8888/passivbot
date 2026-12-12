@@ -158,10 +158,10 @@ def _stale_mode_problems(state_path: str, coin: str, mode: str) -> list[str]:
         # A missing or unreadable file is not a verdict: leave the cache empty so
         # the next call re-checks once the file appears.
         return []
-    # Only a successful read is final. The config is fixed for the life of a
-    # process, so the per-cycle startup check must not re-read the state file
-    # (and re-parse every ledger) on every tick.
-    _MODE_CHECKED.add(cache_key)
+    # Only a successful read *and* a clean verdict are final. Caching a
+    # rejection would let the next cycle in the same process hit the cache and
+    # return no problems, and the stale ledger would then be re-initialised as
+    # a fresh position.
     expected = f"{coin}:{mode}"
     problems: list[str] = []
     for key, ledger in (state.get("sides") or {}).items():
@@ -181,6 +181,8 @@ def _stale_mode_problems(state_path: str, coin: str, mode: str) -> list[str]:
                 f"ledger {key} was created with direction_mode={recorded} but the config says {mode}; "
                 "use a new state path (start a new position)"
             )
+    if not problems:
+        _MODE_CHECKED.add(cache_key)
     return problems
 
 

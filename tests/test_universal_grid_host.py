@@ -343,3 +343,40 @@ def test_backtest_accepts_universal_grid_when_isolation_is_clean():
     prep_backtest_args(
         config, _BACKTEST_MSS, "binance", is_runtime_compiled=True
     )
+
+
+def test_backtest_rejects_isolation_breach_on_the_cached_params_path():
+    # The isolation rules read the config and the coin list only, so a run that
+    # reuses cached params must reject exactly like a fresh one. The check used
+    # to sit inside the `backtest_params is None` branch, which meant a warm
+    # cache skipped it and HSL/TWEL could rewrite grid orders unnoticed.
+    from backtest import prep_backtest_args
+
+    config = _backtest_ready_config()
+    _, _, _, cached = prep_backtest_args(
+        config, _BACKTEST_MSS, "binance", is_runtime_compiled=True
+    )
+    config["bot"]["short"]["unstuck"]["enabled"] = True
+    with pytest.raises(ValueError, match="unstuck"):
+        prep_backtest_args(
+            config,
+            _BACKTEST_MSS,
+            "binance",
+            backtest_params=cached,
+            is_runtime_compiled=True,
+        )
+
+
+def test_rejected_state_file_stays_rejected_on_later_cycles(tmp_path):
+    # The per-process cache may only store a clean verdict. Caching the
+    # rejection would make the next startup check in the same process return no
+    # problems, and the stale ledger would be re-initialised as a fresh
+    # position instead of the instance refusing to start.
+    state_path = tmp_path / "universal_grid_state.json"
+    save_state(state_path, {"sides": {"BTC:neutral": {"anchor": 100.0}}})
+    config = _example()
+    config["live"]["universal_grid_state_path"] = str(state_path)
+    for _ in range(3):
+        with pytest.raises(ValueError, match="new state path"):
+            validate_startup(config)
+
