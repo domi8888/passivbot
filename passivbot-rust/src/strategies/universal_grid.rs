@@ -309,6 +309,17 @@ pub fn validate_arithmetic(params: &UniversalGridParams) -> Result<(), String> {
     if !params.reject_backoff_seconds.is_finite() || params.reject_backoff_seconds <= 0.0 {
         return Err("reject_backoff_seconds must be finite and > 0".into());
     }
+    // Fractions, not percent: `0.05` means 5%. Without this bound a config that
+    // says `5` (intending 5%) silently asks for a 500% move, so the trigger
+    // never fires and the safety net is not there when it is needed.
+    for (name, value) in [
+        ("take_profit_pct", params.take_profit_pct),
+        ("stop_loss_pct", params.stop_loss_pct),
+    ] {
+        if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+            return Err(format!("{name} must be a fraction in [0, 1] (0.05 = 5%)"));
+        }
+    }
     if params.levels_down > MAX_GRID_LEVELS || params.levels_up > MAX_GRID_LEVELS {
         return Err(format!("grid levels must not exceed {MAX_GRID_LEVELS}"));
     }
@@ -1401,8 +1412,16 @@ fn plan_entries(
             intent.kind == IntentKind::Entry
                 && intent.book_side == side
                 && intent.generation == ledger.generation
-                && !intent.cancel_requested
-                && (intent.seen || now_ms.saturating_sub(intent.placed_ms) < SNAPSHOT_GRACE_MS)
+                // A cancelled order keeps its slot until the snapshot stops
+                // showing it. Treating it as gone the moment the cancel is
+                // requested would let the kernel run one entry over
+                // `max_active_entries` while the exchange still has it resting.
+                && if intent.cancel_requested {
+                    intent.seen
+                } else {
+                    intent.seen
+                        || now_ms.saturating_sub(intent.placed_ms) < SNAPSHOT_GRACE_MS
+                }
         })
         .map(|(index, _)| index)
         .collect();
@@ -1452,6 +1471,11 @@ fn plan_entries(
             if !burst {
                 break;
             }
+        } else if entry_cancel_pending(ledger, side) {
+            // One unconfirmed cancel at a time. Starting a second replacement
+            // while the exchange still shows the first cancelled order would
+            // leave two cancels in flight and one extra order resting.
+            continue;
         } else if let Some(far_pos) = farthest_live(ledger, &live) {
             let far_level = ledger.intents[live[far_pos]].level;
             if level >= far_level || (!gate_open && !activated) {
@@ -1476,6 +1500,11 @@ fn plan_entries(
     let mut orders = Vec::new();
     for index in &live {
         let intent = &ledger.intents[*index];
+        if intent.cancel_requested {
+            // The cancel is already in flight; re-advertising the order would
+            // re-place what the executor is about to remove.
+            continue;
+        }
         let remaining = (intent.qty - intent.filled_qty).max(0.0);
         if remaining + QTY_EPS < exchange.min_qty {
             // A partially filled order can leave a remainder below the venue
@@ -1514,8 +1543,23 @@ fn plan_entries(
 fn farthest_live(ledger: &GridLedger, live: &[usize]) -> Option<usize> {
     live.iter()
         .enumerate()
+        // An order that is already being cancelled cannot be replaced again.
+        .filter(|(_, index)| !ledger.intents[**index].cancel_requested)
         .max_by_key(|(_, index)| ledger.intents[**index].level)
         .map(|(pos, _)| pos)
+}
+
+/// Whether this side already has an entry cancel the exchange has not acted on
+/// yet. Entry replacement waits for it, so the resting count never exceeds
+/// `max_active_entries`.
+fn entry_cancel_pending(ledger: &GridLedger, side: BookSide) -> bool {
+    ledger.intents.iter().any(|intent| {
+        intent.kind == IntentKind::Entry
+            && intent.book_side == side
+            && intent.generation == ledger.generation
+            && intent.cancel_requested
+            && intent.seen
+    })
 }
 
 fn fits_cap(
@@ -2210,6 +2254,61 @@ mod tests {
             far_intent.map(|intent| intent.cancel_requested).unwrap_or(true),
             "the far take-profit is cancelled only after the near one is confirmed"
         );
+    }
+
+    #[test]
+    fn entry_replacement_starts_one_cancel_at_a_time() {
+        let mut params = long_params();
+        params.levels_down = 6.0;
+        params.max_active_entries = 3.0;
+        params.cooldown_seconds = 0.0;
+        // Three entries parked far below the anchor.
+        let started = drive(&params, GridLedger::default(), 0, 96.4, 96.5, 0.0, &[], &[], true);
+        let resting: Vec<GridOpenOrder> = started
+            .ledger
+            .intents
+            .iter()
+            .map(|intent| GridOpenOrder {
+                price: intent.price,
+                qty: intent.qty,
+                is_entry: true,
+                book_side: BookSide::Long,
+            })
+            .collect();
+        assert_eq!(resting.len(), 3);
+        // Price jumps back above the anchor, so three nearer levels open up at
+        // once. Only one may be swapped per step: the other two would be
+        // cancels the exchange has not acted on yet, and their orders are still
+        // resting on top of `max_active_entries`.
+        let update = drive(&params, started.ledger, 1_000, 99.4, 99.5, 0.0, &[], &resting, true);
+        let cancelled = update
+            .ledger
+            .intents
+            .iter()
+            .filter(|intent| intent.cancel_requested)
+            .count();
+        assert_eq!(cancelled, 1, "only one entry cancel may be in flight");
+        let near = update
+            .entries
+            .iter()
+            .filter(|order| (order.price - 99.0).abs() < 1e-9)
+            .count();
+        assert_eq!(near, 1, "the freed slot goes to the nearest level, once");
+    }
+
+    #[test]
+    fn percent_style_trigger_is_rejected_as_a_fraction() {
+        let mut params = long_params();
+        params.take_profit_pct = 5.0;
+        assert!(
+            validate_arithmetic(&params).is_err(),
+            "`5` means 500%, not 5%; the config must be rejected"
+        );
+        params.take_profit_pct = 0.05;
+        params.stop_loss_pct = 0.02;
+        assert!(validate_arithmetic(&params).is_ok());
+        params.stop_loss_pct = 2.0;
+        assert!(validate_arithmetic(&params).is_err());
     }
 
     #[test]

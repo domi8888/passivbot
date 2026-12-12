@@ -57,6 +57,15 @@ since the latest release tag; these features may already be available when insta
 - `universal_grid` only schedules a gate wakeup when a gate would actually unlock work, and
   the backtest open-order snapshot subtracts partially filled quantity instead of dropping the
   whole order.
+- `universal_grid` entry replacement keeps the cancelled order in the slot count until the
+  snapshot stops showing it, and starts at most one replacement per side per step. Previously
+  the freed slot was credited the moment the cancel was requested, so a step that opened
+  several nearer levels at once could mark every far order for cancellation and place all the
+  replacements while the exchange still had the originals resting, running over
+  `max_active_entries`.
+- `universal_grid` now rejects `take_profit_pct` / `stop_loss_pct` outside `[0, 1]`. They are
+  fractions (`0.05` = 5%), so a config that said `5` silently asked for a 500% move and the
+  trigger never fired.
 
 - Monitor fill payloads now carry `fee_source`/`fee_quality` alongside `fee`, so downstream
   consumers can tell a genuinely reported zero fee apart from a missing one (previously both

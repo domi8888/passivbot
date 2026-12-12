@@ -66,12 +66,22 @@ A lot that is merely waiting for the take-profit gate (`tp_cooldown_seconds`) is
 case: it stays unprotected until the gate opens, and `next_wakeup_ms` schedules a wakeup at
 that instant. That is the documented placement-rate behaviour, not a replacement.
 
+## Entry replacement
+
+Entries use the same wait-for-confirmation rule, but for the opposite reason: an extra resting
+entry is extra exposure, not extra protection. A cancelled entry keeps its slot until the
+snapshot stops showing it, and a side starts at most one replacement per step. Without that,
+a single step that opened several nearer levels at once would mark every far order for
+cancellation and place all the replacements immediately — the exchange would briefly hold more
+than `max_active_entries` orders. The wait costs one cycle per replacement.
+
 ## Units
 
 - `spacing_value` is a price (`fixed_price`) or a fraction of the anchor (`fixed_pct`).
 - `qty_value` is a quantity, a notional, or an equity fraction, depending on `qty_rule`.
 - `take_profit_pct`, `stop_loss_pct`, `fee_rate` are **fractions**: `0.05` means 5%.
-  `0` disables the trigger.
+  `0` disables the trigger. Startup validation rejects anything above `1`, so a config that
+  says `5` (meaning 5%) fails loudly instead of silently asking for a 500% move.
 - `cooldown_seconds`, `tp_cooldown_seconds`, `reject_backoff_seconds`, `timeout_seconds`
   are seconds.
 
