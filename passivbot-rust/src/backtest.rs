@@ -3130,6 +3130,19 @@ impl<'a> Backtest<'a> {
         if self.strategy_kind != crate::strategies::StrategyKind::UniversalGrid {
             return;
         }
+        // Only grid orders are grid fills. HSL panic closes, TWEL reductions and
+        // anything else acting on the same position are not: booking them here
+        // would reduce a lot at a price the grid never set, or credit an entry
+        // that never happened, and the next consistency check would halt. The
+        // backtest entry now rejects HSL/TWEL for this kind, but the whitelist
+        // keeps the invariant local instead of relying on a config check.
+        match order.order_type {
+            crate::types::OrderType::EntryUniversalGridLong
+            | crate::types::OrderType::CloseUniversalGridLong
+            | crate::types::OrderType::EntryUniversalGridShort
+            | crate::types::OrderType::CloseUniversalGridShort => {}
+            _ => return,
+        }
         self.grid_fill_seq = self.grid_fill_seq.saturating_add(1);
         let fill = crate::strategies::universal_grid::GridFill {
             trade_id: format!(

@@ -617,7 +617,12 @@ pub fn step(
             // close_all exits stay reachable from the halted state; otherwise a
             // stuck ledger would keep a live position forever.
             ledger.phase = GridPhase::Closing;
-            ledger.halt_reason = "exit".into();
+            if ledger.halt_reason.is_empty() {
+                // Keep the first reason. A mismatch halt that later exits on
+                // `close_all` must still tell the operator why it stopped, or
+                // the log only ever says "exit".
+                ledger.halt_reason = "exit".into();
+            }
             for intent in ledger.intents.iter_mut() {
                 if intent.kind == IntentKind::Entry {
                     intent.cancel_requested = true;
@@ -639,7 +644,10 @@ pub fn step(
         if ledger.phase == GridPhase::Stopped {
             continue;
         } else if ledger.phase == GridPhase::Closing {
-            closes.extend(plan_flatten(params, side, book, exchange, &ledger));
+            let position_qty = if side == BookSide::Long { long_qty } else { short_qty };
+            closes.extend(plan_flatten(
+                params, side, book, exchange, &ledger, position_qty,
+            ));
         } else {
             closes.extend(plan_takes(params, side, now_ms, &mut ledger));
         }
@@ -919,15 +927,21 @@ fn remember_trade(ledger: &mut GridLedger, trade_id: &str, timestamp_ms: u64) ->
     if ledger.seen_trade_ids.iter().any(|seen| seen == trade_id) {
         return false;
     }
-    ledger.seen_trade_ids.push(trade_id.to_string());
-    ledger.seen_trade_ms.push(timestamp_ms);
+    // Align before appending. A state file written by an older build may carry
+    // ids without timestamps; padding after the push would put the new
+    // timestamp at index 0 and shift every historical id by one, which inflates
+    // `seen_floor_ms` on the next eviction and makes the following real fill
+    // look like a replay. Padding first keeps index alignment: the historical
+    // ids get 0 (unknown, floor stays put) and the new timestamp lands last.
     if ledger.seen_trade_ms.len() < ledger.seen_trade_ids.len() {
-        // Defensive: a state file written by an older build may only carry ids.
-        let pad = ledger.seen_trade_ids.len() - ledger.seen_trade_ms.len();
-        ledger.seen_trade_ms.resize(ledger.seen_trade_ms.len() + pad, 0);
+        ledger
+            .seen_trade_ms
+            .resize(ledger.seen_trade_ids.len(), 0);
     } else if ledger.seen_trade_ms.len() > ledger.seen_trade_ids.len() {
         ledger.seen_trade_ms.truncate(ledger.seen_trade_ids.len());
     }
+    ledger.seen_trade_ids.push(trade_id.to_string());
+    ledger.seen_trade_ms.push(timestamp_ms);
     if ledger.seen_trade_ids.len() > SEEN_TRADE_CAP {
         let drop = ledger.seen_trade_ids.len() - SEEN_TRADE_CAP;
         let evicted_floor = ledger.seen_trade_ms.drain(0..drop).max().unwrap_or(0);
@@ -1775,6 +1789,7 @@ fn plan_flatten(
     book: &OrderBook,
     exchange: &ExchangeParams,
     ledger: &GridLedger,
+    position_qty: f64,
 ) -> Vec<Order> {
     let mut qty = ledger
         .lots
@@ -1784,6 +1799,14 @@ fn plan_flatten(
         .sum::<f64>();
     if ledger.carried_side == side {
         qty += ledger.carried_qty;
+    }
+    // The ledger can disagree with the exchange — that is exactly what a
+    // `position_mismatch` halt means. Never send more than the venue actually
+    // holds: an over-close is rejected as fatal by the Python validator and
+    // turns a clean halt into a crash loop, while an under-close would leave a
+    // position behind and halt again on the next tick.
+    if position_qty.is_finite() {
+        qty = qty.min(position_qty.max(0.0));
     }
     if qty <= QTY_EPS {
         return Vec::new();
@@ -2494,6 +2517,60 @@ mod tests {
     }
 
     #[test]
+    fn single_tp_short_mode_rejects_net_long_at_startup() {
+        let mut params = long_params();
+        params.direction_mode = DirectionMode::Short;
+        params.carried_mode = CarriedMode::SingleTp;
+        params.carried_tp_price = 90.0;
+        let err = step(
+            &params,
+            &exchange(),
+            &book(100.0, 100.2),
+            10_000.0,
+            1.0,
+            0.0,
+            0,
+            &[],
+            &[],
+            GridLedger::default(),
+            true,
+            BookSide::Short,
+        );
+        assert!(
+            err.is_err(),
+            "short mode must refuse a net long carried position at startup"
+        );
+    }
+
+    #[test]
+    fn single_tp_with_both_legs_halts_on_the_first_tick() {
+        // Both legs present nets to zero, so `reject_new_instance` lets startup
+        // through. The single-side branch still takes the *gross* enabled-side
+        // quantity, and the two-sided consistency check then trips on the other
+        // leg. This pins the accepted behaviour: halt on the first tick, not a
+        // silent ignore. Spec section 10 item 6 only demands a startup rejection
+        // for a net position against the mode.
+        let mut params = long_params();
+        params.carried_mode = CarriedMode::SingleTp;
+        params.carried_tp_price = 110.0;
+        let update = drive_side(
+            &params,
+            GridLedger::default(),
+            0,
+            100.0,
+            100.2,
+            1.0,
+            1.0,
+            &[],
+            &[],
+            false,
+            BookSide::Long,
+        );
+        assert_eq!(update.ledger.phase, GridPhase::Halted);
+        assert_eq!(update.ledger.halt_reason, "position_mismatch");
+    }
+
+    #[test]
     fn same_take_profit_prices_merge() {
         let _params = long_params();
         let orders = merge_orders(BookSide::Long, vec![(98.0, 1.0), (98.0, 1.0)], false);
@@ -2511,6 +2588,60 @@ mod tests {
 
     // --- Regression tests for review P1 findings (added before the fix; these
     // encode the desired contract and are expected to fail on the old code). ---
+
+    #[test]
+    fn mismatch_halt_flattens_only_the_real_position() {
+        // The ledger says 3.0 long, the account holds 1.0. `check_position_consistency`
+        // halts, and the same tick's exit trigger moves the ledger to Closing. The
+        // flatten must be capped at the real position: sending 3.0 would be
+        // rejected by the Python validator as an over-close (a crash loop), and
+        // sending nothing would leave the position behind.
+        let mut params = long_params();
+        params.timeout_seconds = 1.0;
+        let mut ledger = GridLedger::default();
+        ledger.anchor = 100.0;
+        ledger.spacing = 1.0;
+        ledger.generation = 1;
+        ledger.started_ms = 0;
+        ledger.equity_snapshot = 1_000.0;
+        ledger.lots = vec![
+            GridLot {
+                id: 1,
+                qty: 1.5,
+                entry_price: 99.0,
+                tp_price: 100.0,
+                generation: 1,
+                level: 1,
+                book_side: BookSide::Long,
+            },
+            GridLot {
+                id: 2,
+                qty: 1.5,
+                entry_price: 98.0,
+                tp_price: 99.0,
+                generation: 1,
+                level: 2,
+                book_side: BookSide::Long,
+            },
+        ];
+        let update = drive(&params, ledger, 10_000, 99.0, 99.1, 1.0, &[], &[], false);
+        assert_eq!(update.ledger.phase, GridPhase::Closing);
+        assert_eq!(
+            update.ledger.halt_reason, "position_mismatch",
+            "the original halt reason must survive the exit transition"
+        );
+        let closes: Vec<_> = update
+            .closes
+            .iter()
+            .filter(|order| order.order_type == OrderType::CloseUniversalGridLong)
+            .collect();
+        assert_eq!(closes.len(), 1);
+        assert!(
+            (closes[0].qty.abs() - 1.0).abs() < 1e-9,
+            "flatten qty {} must equal the real position, not the ledger total",
+            closes[0].qty
+        );
+    }
 
     #[test]
     fn price_improved_entry_fill_is_credited_and_spawns_lot() {
@@ -2803,6 +2934,35 @@ mod tests {
     }
 
     // --- Additional coverage added with the fixes. ---
+
+    #[test]
+    fn legacy_state_without_timestamps_keeps_id_alignment() {
+        // An older build persisted only `seen_trade_ids`. Loading that file
+        // leaves `seen_trade_ms` empty, and the first new fill must line up with
+        // the last id rather than index 0. Misalignment pushes `seen_floor_ms`
+        // to the newest timestamp on eviction, so the next real fill looks like
+        // a replay and is dropped.
+        let mut ledger = GridLedger::default();
+        ledger.seen_trade_ids = (0..SEEN_TRADE_CAP)
+            .map(|i| format!("old{i}"))
+            .collect();
+        assert!(ledger.seen_trade_ms.is_empty());
+
+        assert!(remember_trade(&mut ledger, "new", 5_000));
+        assert_eq!(ledger.seen_trade_ms.len(), ledger.seen_trade_ids.len());
+        assert_eq!(*ledger.seen_trade_ms.last().unwrap(), 5_000);
+        assert!(
+            ledger.seen_floor_ms <= 1,
+            "legacy ids have no timestamps, so the floor must stay at the bottom"
+        );
+
+        // A fill that is older than the just-seen one but still newer than the
+        // floor has to be accepted. The broken ordering rejected it.
+        assert!(
+            remember_trade(&mut ledger, "real", 4_000),
+            "a genuine fill must not be mistaken for a replay"
+        );
+    }
 
     #[test]
     fn neutral_long_and_short_calls_produce_identical_ledgers() {

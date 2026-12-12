@@ -2700,18 +2700,26 @@ def prep_backtest_args(
             raise ValueError(
                 "backtest.liquidation_threshold must satisfy 0.0 <= x < 1.0"
             )
-        if (
-            str(strategy_kind) == "universal_grid"
-            and bool(
+        if str(strategy_kind) == "universal_grid":
+            # The backtest runs the same orchestrator and the same HSL/TWEL
+            # helpers as live, so the isolation rules must match: HSL filters
+            # and appends panic closes, TWEL enforces reductions, and both would
+            # act on orders the grid believes it owns. Only the state-file half
+            # of `validate_startup` is skipped, because a backtest has none.
+            from universal_grid_state import validate_orchestrator_isolation
+
+            validate_orchestrator_isolation(
+                config, coin=coins[0] if coins else None
+            )
+            if bool(
                 require_config_value(config, "backtest.filter_by_min_effective_cost")
-            )
-        ):
-            raise ValueError(
-                "backtest.filter_by_min_effective_cost must be false for universal_grid: "
-                "the strategy sizes every level itself (qty_value / equity_pct), so the "
-                "initial-qty-pct projection this filter relies on does not exist and the "
-                "gate would decide on a made-up number. Live startup enforces the same rule."
-            )
+            ):
+                raise ValueError(
+                    "backtest.filter_by_min_effective_cost must be false for universal_grid: "
+                    "the strategy sizes every level itself (qty_value / equity_pct), so the "
+                    "initial-qty-pct projection this filter relies on does not exist and the "
+                    "gate would decide on a made-up number. Live startup enforces the same rule."
+                )
         btc_collateral_cap = float(
             require_config_value(config, "backtest.btc_collateral_cap")
         )

@@ -29,7 +29,20 @@ def _effective_side_config(config: dict, coin: str, side: str) -> dict:
     if not isinstance(overrides, dict):
         return base
     patch = None
-    for key in (coin, coin.split("/")[0].split(":")[0]):
+    candidates = [coin, coin.split("/")[0].split(":")[0]]
+    # A runtime override key can be an equivalent spelling of the same market
+    # (`BTC/USDT` for a `BTC/USDC:USDC` listing, resolved by `coin_to_symbol`).
+    # Match on the base asset, but only when it is unambiguous: two overrides on
+    # the same base mean we cannot tell which one the runtime picked.
+    base_asset = coin.split("/")[0].split(":")[0]
+    same_base = [
+        str(key)
+        for key in overrides
+        if str(key).split("/")[0].split(":")[0] == base_asset
+    ]
+    if len(same_base) == 1 and same_base[0] not in candidates:
+        candidates.append(same_base[0])
+    for key in candidates:
         candidate = overrides.get(key)
         if isinstance(candidate, dict):
             patch = (candidate.get("bot") or {}).get(side)
@@ -37,6 +50,23 @@ def _effective_side_config(config: dict, coin: str, side: str) -> dict:
     if isinstance(patch, dict):
         _deep_merge(base, patch)
     return base
+
+
+def effective_direction_mode(config: dict, coin: str, side: str = "long") -> str:
+    """`direction_mode` from the coin's effective config, overrides folded in.
+
+    The live host used to read `bot.<side>.strategy` directly, while the startup
+    check folded `coin_overrides`. A neutral mode declared only in an override
+    then made the two disagree, and the host wrote per-side ledger keys instead
+    of the shared neutral key.
+    """
+    grid = (
+        (_effective_side_config(config, coin, side).get("strategy") or {}).get(
+            "universal_grid"
+        )
+        or {}
+    )
+    return str(grid.get("direction_mode") or "") if isinstance(grid, dict) else ""
 
 
 def _approved_symbols(config: dict) -> list[str]:
@@ -69,7 +99,11 @@ def _effective_cooldown_problems(side_cfg: dict, side: str) -> list[str]:
     if not isinstance(cooldown, dict):
         return [f"bot.{side}.entry_cooldown must be an object"]
     problems: list[str] = []
-    for key in ("base_duration_minutes", "min_duration_minutes"):
+    for key in (
+        "base_duration_minutes",
+        "min_duration_minutes",
+        "max_duration_minutes",
+    ):
         try:
             value = float(cooldown.get(key) or 0.0)
         except (TypeError, ValueError):
@@ -121,7 +155,13 @@ def _stale_mode_problems(state_path: str, coin: str, mode: str) -> list[str]:
     try:
         state = load_state(state_path)
     except (OSError, ValueError):
+        # A missing or unreadable file is not a verdict: leave the cache empty so
+        # the next call re-checks once the file appears.
         return []
+    # Only a successful read is final. The config is fixed for the life of a
+    # process, so the per-cycle startup check must not re-read the state file
+    # (and re-parse every ledger) on every tick.
+    _MODE_CHECKED.add(cache_key)
     expected = f"{coin}:{mode}"
     problems: list[str] = []
     for key, ledger in (state.get("sides") or {}).items():
@@ -144,8 +184,19 @@ def _stale_mode_problems(state_path: str, coin: str, mode: str) -> list[str]:
     return problems
 
 
-def validate_startup(config: dict) -> None:
-    """Reject a universal_grid config that would let the outer bot rewrite orders."""
+def validate_orchestrator_isolation(config: dict, *, coin: str | None = None) -> None:
+    """Reject a config whose outer layers would rewrite universal_grid orders.
+
+    Shared by the live startup path and the backtest entry: both run the same
+    orchestrator and the same HSL/TWEL helpers, so a config that lets them act
+    on a grid produces untrustworthy orders in either place. Only the
+    order-rewriting knobs live here.
+
+    `coin` lets the backtest pass the symbol it actually trades (`backtest.coins`
+    rather than `live.approved_coins`), so per-coin overrides still fold in. The
+    single-symbol rule and the neutral "both sides approved" rule stay in
+    `validate_startup`: they describe a live instance, not a backtest.
+    """
     live = config.get("live") or {}
     if str(live.get("strategy_kind") or "") != "universal_grid":
         return
@@ -156,24 +207,15 @@ def validate_startup(config: dict) -> None:
         problems.append("live.market_orders_allowed must be false")
     if str(live.get("time_in_force") or "") != "good_till_cancelled":
         problems.append("live.time_in_force must be good_till_cancelled")
-    if live.get("filter_by_min_effective_cost") is not False:
-        problems.append("live.filter_by_min_effective_cost must be false")
     try:
         loss = float(live.get("max_realized_loss_pct"))
     except (TypeError, ValueError):
         loss = -1.0
     if loss < 1.0:
         problems.append("live.max_realized_loss_pct must be >= 1")
-    state_path = live.get("universal_grid_state_path")
-    if not isinstance(state_path, str) or not state_path.strip():
-        problems.append("live.universal_grid_state_path is required")
-    elif not os.path.isabs(state_path):
-        problems.append("live.universal_grid_state_path must be absolute")
-    symbols = _approved_symbols(config)
-    if len(set(symbols)) != 1:
-        problems.append("universal_grid v1 requires exactly one approved symbol")
-    coin = symbols[0] if symbols else ""
-    bot = config.get("bot") or {}
+    if coin is None:
+        symbols = _approved_symbols(config)
+        coin = symbols[0] if symbols else ""
     grids: dict[str, dict] = {}
     for side in ("long", "short"):
         side_cfg = _effective_side_config(config, coin, side)
@@ -197,6 +239,44 @@ def validate_startup(config: dict) -> None:
                 )
         problems.extend(_effective_cooldown_problems(side_cfg, side))
         grid = (side_cfg.get("strategy") or {}).get("universal_grid") or {}
+        grids[side] = grid if isinstance(grid, dict) else {}
+    long_mode = grids["long"].get("direction_mode")
+    short_mode = grids["short"].get("direction_mode")
+    if long_mode != short_mode:
+        problems.append("long and short universal_grid direction_mode must match")
+    if long_mode == "neutral" and grids["long"] != grids["short"]:
+        problems.append(
+            "long and short universal_grid parameters must be identical in neutral mode"
+        )
+    if problems:
+        raise ValueError("universal_grid config rejected: " + "; ".join(problems))
+
+
+def validate_startup(config: dict) -> None:
+    """Reject a universal_grid config that cannot start a live instance safely."""
+    live = config.get("live") or {}
+    if str(live.get("strategy_kind") or "") != "universal_grid":
+        return
+    validate_orchestrator_isolation(config)
+    problems: list[str] = []
+    # The filter key differs per entry point (live.* here, backtest.* there), so
+    # each side checks its own. Both must be off: the strategy sizes every level
+    # itself, and the filter's initial-qty-pct projection does not exist.
+    if live.get("filter_by_min_effective_cost") is not False:
+        problems.append("live.filter_by_min_effective_cost must be false")
+    state_path = live.get("universal_grid_state_path")
+    if not isinstance(state_path, str) or not state_path.strip():
+        problems.append("live.universal_grid_state_path is required")
+    elif not os.path.isabs(state_path):
+        problems.append("live.universal_grid_state_path must be absolute")
+    symbols = _approved_symbols(config)
+    if len(set(symbols)) != 1:
+        problems.append("universal_grid v1 requires exactly one approved symbol")
+    coin = symbols[0] if symbols else ""
+    grids: dict[str, dict] = {}
+    for side in ("long", "short"):
+        side_cfg = _effective_side_config(config, coin, side)
+        grid = (side_cfg.get("strategy") or {}).get("universal_grid") or {}
         if not isinstance(grid, dict):
             grid = {}
         grids[side] = grid
@@ -214,21 +294,14 @@ def validate_startup(config: dict) -> None:
             if price <= 0.0:
                 problems.append(f"bot.{side}.strategy.universal_grid.carried_tp_price must be > 0")
     long_mode = grids["long"].get("direction_mode")
-    short_mode = grids["short"].get("direction_mode")
-    if long_mode != short_mode:
-        problems.append("long and short universal_grid direction_mode must match")
-    if isinstance(state_path, str) and os.path.isabs(state_path) and isinstance(long_mode, str):
-        problems.extend(_stale_mode_problems(state_path, coin, long_mode))
     if long_mode == "neutral":
-        # Both per-side calls must see the same ledger and the same params, and
-        # both sides must be enabled; otherwise the two copies drift apart.
+        # Both per-side calls must be enabled for this coin, or one of them never
+        # runs and the shared ledger stops advancing.
         for side in ("long", "short"):
             if coin and coin not in _approved_for_side(config, side):
                 problems.append(f"live.approved_coins.{side} must include {coin} in neutral mode")
-        if grids["long"] != grids["short"]:
-            problems.append(
-                "long and short universal_grid parameters must be identical in neutral mode"
-            )
+    if isinstance(state_path, str) and os.path.isabs(state_path) and isinstance(long_mode, str):
+        problems.extend(_stale_mode_problems(state_path, coin, long_mode))
     if problems:
         raise ValueError("universal_grid startup rejected: " + "; ".join(problems))
 
@@ -384,6 +457,36 @@ def open_orders_for_side(orders: Iterable[dict], pside: str) -> list[dict]:
     return snapshot
 
 
+_CLOSING_STALL_WARNED: set[tuple[str, str]] = set()
+
+
+def _warn_if_closing_waits_forever(symbol: str, key: str, ledger: dict) -> None:
+    """Flag a closing ledger that has no lots left but still holds intents.
+
+    `Stopped` needs every intent terminal. An intent the snapshot keeps marking
+    `seen` (two orders resting at the same price, so the match lands on the other
+    one) never ages out, and the ledger can sit in `closing` with nothing left to
+    flatten and no order to send. Warn once instead of every cycle.
+    """
+    if str(ledger.get("phase") or "") != "closing":
+        return
+    if ledger.get("lots"):
+        return
+    intents = ledger.get("intents") or []
+    if not intents:
+        return
+    if (symbol, key) in _CLOSING_STALL_WARNED:
+        return
+    _CLOSING_STALL_WARNED.add((symbol, key))
+    logging.warning(
+        "[universal_grid] %s (%s) is closing with no lots but %d unresolved intents; "
+        "check for a same-price order the snapshot keeps reporting as resting",
+        symbol,
+        key,
+        len(intents),
+    )
+
+
 def store_ledgers(
     state: dict[str, Any],
     symbol: str,
@@ -403,6 +506,9 @@ def store_ledgers(
         if pside not in {"long", "short"} or not isinstance(ledger, dict):
             continue
         key = side_key(symbol, pside, neutral=neutral)
+        candidate = item.get("next_wakeup_ms")
+        if isinstance(candidate, int) and candidate > 0:
+            wakeup = candidate if wakeup is None else min(wakeup, candidate)
         if neutral and key in written:
             # Both calls receive the same ledger and must return the same one;
             # divergence means the two sides saw different inputs.
@@ -411,10 +517,10 @@ def store_ledgers(
                     "[universal_grid] %s side ledgers diverged in neutral mode; keeping the first",
                     symbol,
                 )
+            # The wakeup was already counted above on purpose: both copies carry
+            # it, and dropping the second one can lose the earlier instant.
             continue
         written[key] = ledger
         sides[key] = ledger
-        candidate = item.get("next_wakeup_ms")
-        if isinstance(candidate, int) and candidate > 0:
-            wakeup = candidate if wakeup is None else min(wakeup, candidate)
+        _warn_if_closing_waits_forever(symbol, key, ledger)
     return wakeup

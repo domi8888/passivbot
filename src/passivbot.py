@@ -18032,7 +18032,10 @@ class Passivbot:
                     ledger.get("anchor"),
                     len(ledger.get("lots") or []),
                 )
-        self._universal_grid_halt_seen = current
+        # Keep what was already reported. A tick where the side is skipped
+        # (panic/manual) returns an empty list; replacing the set would forget
+        # the halt and log it again on recovery.
+        self._universal_grid_halt_seen = seen | current
 
     async def calc_ideal_orders_orchestrator(self):
         """Compute desired orders using Rust orchestrator (JSON API)."""
@@ -18195,6 +18198,7 @@ class Passivbot:
         if strategy_kind == "universal_grid":
             from universal_grid_state import (
                 acquire_instance_lock,
+                effective_direction_mode,
                 fills_for_side,
                 ledger_for,
                 load_state,
@@ -18207,11 +18211,13 @@ class Passivbot:
             grid_state_path = (config.get("live") or {}).get("universal_grid_state_path")
             acquire_instance_lock(grid_state_path)
             grid_state = load_state(grid_state_path)
-            grid_cfg = (((config or {}).get("bot") or {}).get("long") or {}).get(
-                "strategy"
-            ) or {}
+            # Read the *effective* config: `validate_startup` folds
+            # `coin_overrides` in, and a neutral mode declared only in an
+            # override must produce the shared neutral ledger key here too.
             grid_neutral = (
-                str((grid_cfg.get("universal_grid") or {}).get("direction_mode") or "")
+                effective_direction_mode(
+                    config or {}, symbols[0] if symbols else ""
+                )
                 == "neutral"
             )
         for symbol in symbols:

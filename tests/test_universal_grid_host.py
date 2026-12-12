@@ -260,22 +260,86 @@ def test_backtest_rejects_universal_grid_with_min_cost_filter():
     # grid sizes every level itself. Live startup forces the filter off; the
     # backtest must refuse it too instead of deciding on a made-up fraction.
     from backtest import prep_backtest_args
+
+    config = _backtest_ready_config()
+    config["backtest"]["filter_by_min_effective_cost"] = True
+    with pytest.raises(ValueError, match="filter_by_min_effective_cost"):
+        prep_backtest_args(
+            config, _BACKTEST_MSS, "binance", is_runtime_compiled=True
+        )
+
+
+def _backtest_ready_config():
+    """Template config that passes the isolation rules, for negative tests."""
     from config_utils import get_template_config
 
     config = get_template_config()
     config["live"]["strategy_kind"] = "universal_grid"
+    config["live"]["hedge_mode"] = True
+    config["live"]["market_orders_allowed"] = False
+    config["live"]["time_in_force"] = "good_till_cancelled"
+    config["live"]["max_realized_loss_pct"] = 1.0
     config["backtest"]["coins"] = {"binance": ["BTC/USDT:USDT"]}
-    config["backtest"]["filter_by_min_effective_cost"] = True
-    mss = {
-        "BTC/USDT:USDT": {
-            "maker": 0.0001,
-            "taker": 0.0005,
-            "qty_step": 0.001,
-            "price_step": 0.1,
-            "min_qty": 0.001,
-            "min_cost": 10.0,
-            "c_mult": 1.0,
-        }
+    config["backtest"]["filter_by_min_effective_cost"] = False
+    # The template is a generic bot config: unstuck, TWEL and the entry cooldown
+    # are on by default. A universal_grid backtest has to switch them off, which
+    # is exactly what the isolation check enforces.
+    for side in ("long", "short"):
+        block = config["bot"][side]
+        block["hsl"]["enabled"] = False
+        block["unstuck"]["enabled"] = False
+        block["risk"]["total_exposure_enforcer_enabled"] = False
+        block["entry_cooldown"]["base_duration_minutes"] = 0.0
+        block["entry_cooldown"]["min_duration_minutes"] = 0.0
+        block["entry_cooldown"]["max_duration_minutes"] = 0.0
+    return config
+
+
+_BACKTEST_MSS = {
+    "BTC/USDT:USDT": {
+        "maker": 0.0001,
+        "taker": 0.0005,
+        "qty_step": 0.001,
+        "price_step": 0.1,
+        "min_qty": 0.001,
+        "min_cost": 10.0,
+        "c_mult": 1.0,
     }
-    with pytest.raises(ValueError, match="filter_by_min_effective_cost"):
-        prep_backtest_args(config, mss, "binance", is_runtime_compiled=True)
+}
+
+
+def test_backtest_rejects_universal_grid_with_hsl_enabled():
+    # HSL filters the grid's orders and appends panic closes, and its fills were
+    # being booked as grid take-profits. The backtest must refuse the config
+    # instead of producing a result the grid cannot explain.
+    from backtest import prep_backtest_args
+
+    config = _backtest_ready_config()
+    config["bot"]["long"]["hsl"]["enabled"] = True
+    with pytest.raises(ValueError, match="hsl"):
+        prep_backtest_args(
+            config, _BACKTEST_MSS, "binance", is_runtime_compiled=True
+        )
+
+
+def test_backtest_rejects_universal_grid_with_twel_enabled():
+    # The TWEL enforcer has no strategy-kind guard, so it would reduce a grid
+    # position in the backtest exactly as it does live.
+    from backtest import prep_backtest_args
+
+    config = _backtest_ready_config()
+    config["bot"]["long"]["risk"]["total_exposure_enforcer_enabled"] = True
+    with pytest.raises(ValueError, match="total_exposure_enforcer"):
+        prep_backtest_args(
+            config, _BACKTEST_MSS, "binance", is_runtime_compiled=True
+        )
+
+
+def test_backtest_accepts_universal_grid_when_isolation_is_clean():
+    # The guard must not fire on a config that follows the rules.
+    from backtest import prep_backtest_args
+
+    config = _backtest_ready_config()
+    prep_backtest_args(
+        config, _BACKTEST_MSS, "binance", is_runtime_compiled=True
+    )

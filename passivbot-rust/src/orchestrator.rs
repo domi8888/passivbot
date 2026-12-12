@@ -5380,7 +5380,14 @@ mod core {
                 .collect();
             entry_prices.sort_by(|a, b| b.partial_cmp(a).unwrap());
             assert_eq!(entry_prices, vec![99.0, 98.0]);
-            assert!(side.next_wakeup_ms.is_none() || side.next_wakeup_ms.unwrap() > 0);
+            // Every entry slot is taken and there are no lots, so nothing can
+            // unlock at a gate: the old `is_none() || > 0` assertion accepted
+            // any value and hid that.
+            assert!(
+                side.next_wakeup_ms.is_none(),
+                "a fully placed grid with no lots must not ask for a wakeup, got {:?}",
+                side.next_wakeup_ms
+            );
         }
 
         #[test]
