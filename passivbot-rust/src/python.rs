@@ -1058,6 +1058,81 @@ mod tests {
             );
         });
     }
+
+    #[test]
+    fn universal_grid_params_from_dict_accepts_ema_gate_keys() {
+        prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            fn base<'py>(py: Python<'py>) -> Bound<'py, PyDict> {
+                let dict = PyDict::new_bound(py);
+                for (key, value) in [
+                    ("direction_mode", "long"),
+                    ("anchor_mode", "auto_mid"),
+                    ("spacing_type", "fixed_price"),
+                    ("qty_rule", "fixed_quantity"),
+                    ("move_mode", "fixed"),
+                    ("stop_type", "none"),
+                    ("carried_mode", "none"),
+                ] {
+                    dict.set_item(key, value).unwrap();
+                }
+                for key in [
+                    "levels_down",
+                    "levels_up",
+                    "manual_anchor_price",
+                    "spacing_value",
+                    "qty_value",
+                    "qty_multiplier",
+                    "tp_grids",
+                    "max_active_tp",
+                    "tp_cooldown_seconds",
+                    "max_active_entries",
+                    "cooldown_seconds",
+                    "reject_backoff_seconds",
+                    "move_trigger_grids",
+                    "max_position_qty",
+                    "max_notional",
+                    "stop_loss_down_value",
+                    "stop_loss_up_value",
+                    "take_profit_pct",
+                    "stop_loss_pct",
+                    "timeout_seconds",
+                    "carried_tp_price",
+                    "fee_rate",
+                ] {
+                    dict.set_item(key, 1.0f64).unwrap();
+                }
+                dict.set_item("levels_down", 10.0f64).unwrap();
+                dict.set_item("tp_grids", 1.0f64).unwrap();
+                dict.set_item("max_active_tp", 1.0f64).unwrap();
+                dict.set_item("reject_backoff_seconds", 1.0f64).unwrap();
+                dict
+            }
+
+            // Config sync now injects the EMA gate keys (spec defaults) into
+            // every universal_grid runtime dict; the converter must accept
+            // them and pass the values through to the kernel JSON.
+            let dict = base(py);
+            dict.set_item("ema_gate_mode", "initial").unwrap();
+            dict.set_item("ema_span_0", 60.0f64).unwrap();
+            dict.set_item("ema_span_1", 600.0f64).unwrap();
+            dict.set_item("initial_ema_dist", 0.01f64).unwrap();
+            let value = universal_grid_strategy_params_from_dict(dict.as_gil_ref())
+                .expect("ema gate keys must be accepted");
+            assert_eq!(value["ema_gate_mode"], "initial");
+            assert_eq!(value["ema_span_0"], 60.0);
+            assert_eq!(value["ema_span_1"], 600.0);
+            assert_eq!(value["initial_ema_dist"], 0.01);
+
+            // Dicts written before the gate existed still convert, with the
+            // gate defaulting to disabled.
+            let legacy = base(py);
+            let value = universal_grid_strategy_params_from_dict(legacy.as_gil_ref())
+                .expect("legacy dict without ema keys must still convert");
+            assert_eq!(value["ema_gate_mode"], "disabled");
+            assert_eq!(value["ema_span_0"], 0.0);
+        });
+    }
 }
 
 #[pyfunction]
@@ -2037,6 +2112,10 @@ fn universal_grid_strategy_params_from_dict(dict: &PyDict) -> PyResult<Value> {
             "carried_mode",
             "carried_tp_price",
             "fee_rate",
+            "ema_gate_mode",
+            "ema_span_0",
+            "ema_span_1",
+            "initial_ema_dist",
         ],
     )?;
     Ok(serde_json::json!({
@@ -2069,6 +2148,10 @@ fn universal_grid_strategy_params_from_dict(dict: &PyDict) -> PyResult<Value> {
         "carried_mode": extract_optional_string(dict, "carried_mode", "none")?,
         "carried_tp_price": extract_value::<f64>(dict, "carried_tp_price")?,
         "fee_rate": extract_value::<f64>(dict, "fee_rate")?,
+        "ema_gate_mode": extract_optional_string(dict, "ema_gate_mode", "disabled")?,
+        "ema_span_0": extract_optional_f64(dict, "ema_span_0")?,
+        "ema_span_1": extract_optional_f64(dict, "ema_span_1")?,
+        "initial_ema_dist": extract_optional_f64(dict, "initial_ema_dist")?,
     }))
 }
 
