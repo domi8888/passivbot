@@ -8,9 +8,19 @@ since the latest release tag; these features may already be available when insta
 
 - Add `universal_grid`, a fourth Rust strategy kind: passive per-symbol grid with a
   per-lot ledger, frozen take-profit prices, entry/TP rate gates, optional anchor moves,
-  and `long`/`short`/`neutral` direction modes. The optimizer rejects this kind. See
+  and `long`/`short`/`neutral` direction modes. CPU optimizer backends (`pymoo`/`deap`)
+  search it through the exact Rust backtest; the GPU screening proxy does not model the
+  ledger and rejects the kind at startup. See
   [docs/universal_grid.md](docs/universal_grid.md) for the prerequisite checklist, units,
   and halted-ledger recovery.
+- Support `universal_grid` in the CPU optimizer: genes exist only for the owning side's
+  grid block (the other side materializes identically), enum-gated and direction-inactive
+  leaves join the vector only when active, and the layers the isolation rules pin off
+  (entry cooldown, HSL, unstuck, exposure enforcers) are excluded instead of searched.
+  The old `universal_grid` spec bounds were `[low, default, high]` triples the optimizer
+  read as `[low, high, step]`, silently pinning most leaves to zero; they are now proper
+  `[low, high, step]` ranges. Candidates whose grid levels fall below venue minimums
+  after independent gene sampling are penalized as invalid instead of aborting the run.
 - Fix `universal_grid` fill attribution: GTC limits that trade through their price (gap
   fills) and partially filled orders are now credited at the actual fill price instead of
   being dropped and tripping the position-consistency halt. Entry orders re-advertise only

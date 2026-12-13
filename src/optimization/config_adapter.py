@@ -26,6 +26,7 @@ from config.strategy_spec import (
 from optimization.bounds import Bound
 from optimizer_overrides import (
     COUPLED_UNSTUCK_EMA_BOUND_KEYS,
+    universal_grid_owner_side,
     unstuck_ema_spans_coupled,
 )
 
@@ -216,6 +217,63 @@ def validate_optimize_bounds_against_bot_config(config: dict, optimize_bounds) -
                 )
 
 
+def _universal_grid_excluded_bound(config, path) -> bool:
+    """Genes a universal_grid candidate must never vary.
+
+    Two groups: outer-layer knobs the strategy isolation rules pin off
+    (entry cooldown, HSL, unstuck, exposure enforcers -- a searched gene
+    here would either be inert while the layer stays disabled or produce
+    candidates the backtest entry rejects outright), and `universal_grid`
+    leaves that cannot affect the evaluated book for this config: the
+    non-owning side's mirrored copy, the inactive direction's level count,
+    and leaves gated by a fixed enum (`anchor_mode`, `move_mode`,
+    `stop_type`, `carried_mode`). The owning side's block is materialized
+    onto both sides at candidate finalization
+    (`sync_universal_grid_optimizer_params`).
+    """
+    if normalize_strategy_kind(config.get("live", {}).get("strategy_kind")) != "universal_grid":
+        return False
+    if path[:2] == ("bot", "hsl"):
+        return True
+    if len(path) < 3 or path[0] != "bot" or path[1] not in ("long", "short"):
+        return False
+    if path[2] in ("entry_cooldown", "hsl", "unstuck"):
+        return True
+    if path[2] == "risk" and path[-1] in (
+        "total_exposure_enforcer_threshold",
+        "position_exposure_enforcer_threshold",
+    ):
+        return True
+    if path[2] != "strategy" or len(path) < 5 or path[3] != "universal_grid":
+        return False
+    owner = universal_grid_owner_side(config)
+    if path[1] != owner:
+        return True
+    grid = (
+        ((config.get("bot") or {}).get(owner, {}).get("strategy") or {}).get(
+            "universal_grid"
+        )
+        or {}
+    )
+    leaf = path[-1]
+    mode = str(grid.get("direction_mode") or "long").strip().lower()
+    if leaf == "levels_up" and mode == "long":
+        return True
+    if leaf == "levels_down" and mode == "short":
+        return True
+    if leaf == "manual_anchor_price" and str(grid.get("anchor_mode") or "").strip().lower() != "manual":
+        return True
+    if leaf == "move_trigger_grids" and str(grid.get("move_mode") or "fixed").strip().lower() == "fixed":
+        return True
+    if leaf in ("stop_loss_down_value", "stop_loss_up_value") and str(
+        grid.get("stop_type") or "none"
+    ).strip().lower() == "none":
+        return True
+    if leaf == "carried_tp_price" and str(grid.get("carried_mode") or "none").strip().lower() != "single_tp":
+        return True
+    return False
+
+
 def get_optimization_key_paths(config) -> List[Tuple[str, Tuple[str, ...]]]:
     key_paths: List[Tuple[str, Tuple[str, ...]]] = []
     template = get_template_config()
@@ -239,6 +297,8 @@ def get_optimization_key_paths(config) -> List[Tuple[str, Tuple[str, ...]]]:
             continue
         resolved = resolve_optimization_bound_path(config, bound_key)
         if resolved is None:
+            continue
+        if _universal_grid_excluded_bound(config, resolved):
             continue
         if canonical_key in OPTIMIZABLE_BOT_KEY_PATHS or resolved[:2] == ("bot", "hsl"):
             key_paths.append((bound_key, resolved))

@@ -43,6 +43,83 @@ def _mirror_short_from_long(config):
     return config
 
 
+UNIVERSAL_GRID_STRATEGY_KIND = "universal_grid"
+
+
+def universal_grid_owner_side(config):
+    """Side whose `universal_grid` block owns the grid geometry genes.
+
+    The kernel reads the generating side's copy; `direction_mode` (a fixed
+    parameter, mirrored to both sides by config sync) picks that side.
+    `neutral` runs both books off one shared block, so the long copy owns
+    the genes and the short copy is materialized from it.
+    """
+    bot_cfg = config.get("bot") or {}
+    for pside in ("long", "short"):
+        grid = (
+            ((bot_cfg.get(pside) or {}).get("strategy") or {}).get(
+                UNIVERSAL_GRID_STRATEGY_KIND
+            )
+            or {}
+        )
+        mode = grid.get("direction_mode")
+        if isinstance(mode, str) and mode.strip():
+            return "short" if mode.strip().lower() == "short" else "long"
+    return "long"
+
+
+def sync_universal_grid_optimizer_params(config):
+    """Materialize one owned `universal_grid` block on both sides.
+
+    Optimizer genes exist only for the owning side (see
+    `optimization.config_adapter`); candidate configs must still carry the
+    identical block on both sides, because neutral mode requires it and the
+    non-generating copy is a synced mirror by contract. Also clamps
+    `max_active_entries` to the smallest active level count, the one
+    cross-parameter constraint independent gene sampling can violate
+    (`validate_arithmetic` rejects a cap above a side's level count).
+    """
+    kind = normalize_strategy_kind(config.get("live", {}).get("strategy_kind"))
+    if kind != UNIVERSAL_GRID_STRATEGY_KIND:
+        return config
+    bot_cfg = config.get("bot", {})
+    owner = universal_grid_owner_side(config)
+    owner_block = (
+        ((bot_cfg.get(owner) or {}).get("strategy") or {}).get(
+            UNIVERSAL_GRID_STRATEGY_KIND
+        )
+    )
+    if not isinstance(owner_block, dict):
+        return config
+    owner_block = deepcopy(owner_block)
+    mode = str(owner_block.get("direction_mode") or "").strip().lower()
+    levels_by_side = {
+        "long": float(owner_block.get("levels_down") or 0.0),
+        "short": float(owner_block.get("levels_up") or 0.0),
+    }
+    active = {
+        "long": ("long",),
+        "short": ("short",),
+        "neutral": ("long", "short"),
+    }.get(mode, ("long",))
+    cap = min(levels_by_side[side] for side in active)
+    max_active = owner_block.get("max_active_entries")
+    if (
+        isinstance(max_active, (int, float))
+        and not isinstance(max_active, bool)
+        and cap > 0
+        and float(max_active) > cap
+    ):
+        owner_block["max_active_entries"] = cap
+    for pside in ("long", "short"):
+        side_cfg = bot_cfg.get(pside)
+        if isinstance(side_cfg, dict):
+            strategy = side_cfg.setdefault("strategy", {})
+            if isinstance(strategy, dict):
+                strategy[UNIVERSAL_GRID_STRATEGY_KIND] = deepcopy(owner_block)
+    return config
+
+
 def unstuck_ema_spans_coupled(config):
     return "couple_unstuck_ema_spans" in (
         config.get("optimize", {}).get("enable_overrides") or []
@@ -56,6 +133,11 @@ def couple_unstuck_ema_spans(config, pside):
     unstuck parameters and require no live/backtest coupling mode.
     """
     kind = normalize_strategy_kind(config.get("live", {}).get("strategy_kind"))
+    if kind == UNIVERSAL_GRID_STRATEGY_KIND:
+        raise ValueError(
+            "optimizer override 'couple_unstuck_ema_spans' requires strategy EMA "
+            "spans; universal_grid has none and runs with unstuck disabled"
+        )
     if any(
         patch.get("override_config_path")
         for patch in (config.get("coin_overrides") or {}).values()

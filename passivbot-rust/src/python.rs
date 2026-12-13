@@ -2003,6 +2003,75 @@ fn ema_anchor_strategy_params_from_dict(dict: &PyDict) -> PyResult<Value> {
     }))
 }
 
+fn universal_grid_strategy_params_from_dict(dict: &PyDict) -> PyResult<Value> {
+    validate_py_dict_keys(
+        dict,
+        "universal_grid strategy params",
+        &[
+            "direction_mode",
+            "levels_down",
+            "levels_up",
+            "anchor_mode",
+            "manual_anchor_price",
+            "spacing_type",
+            "spacing_value",
+            "qty_rule",
+            "qty_value",
+            "qty_multiplier",
+            "tp_grids",
+            "max_active_tp",
+            "tp_cooldown_seconds",
+            "max_active_entries",
+            "cooldown_seconds",
+            "reject_backoff_seconds",
+            "move_mode",
+            "move_trigger_grids",
+            "max_position_qty",
+            "max_notional",
+            "stop_type",
+            "stop_loss_down_value",
+            "stop_loss_up_value",
+            "take_profit_pct",
+            "stop_loss_pct",
+            "timeout_seconds",
+            "carried_mode",
+            "carried_tp_price",
+            "fee_rate",
+        ],
+    )?;
+    Ok(serde_json::json!({
+        "direction_mode": extract_optional_string(dict, "direction_mode", "long")?,
+        "levels_down": extract_value::<f64>(dict, "levels_down")?,
+        "levels_up": extract_value::<f64>(dict, "levels_up")?,
+        "anchor_mode": extract_optional_string(dict, "anchor_mode", "auto_mid")?,
+        "manual_anchor_price": extract_value::<f64>(dict, "manual_anchor_price")?,
+        "spacing_type": extract_optional_string(dict, "spacing_type", "fixed_price")?,
+        "spacing_value": extract_value::<f64>(dict, "spacing_value")?,
+        "qty_rule": extract_optional_string(dict, "qty_rule", "fixed_quantity")?,
+        "qty_value": extract_value::<f64>(dict, "qty_value")?,
+        "qty_multiplier": extract_value::<f64>(dict, "qty_multiplier")?,
+        "tp_grids": extract_value::<f64>(dict, "tp_grids")?,
+        "max_active_tp": extract_value::<f64>(dict, "max_active_tp")?,
+        "tp_cooldown_seconds": extract_value::<f64>(dict, "tp_cooldown_seconds")?,
+        "max_active_entries": extract_value::<f64>(dict, "max_active_entries")?,
+        "cooldown_seconds": extract_value::<f64>(dict, "cooldown_seconds")?,
+        "reject_backoff_seconds": extract_value::<f64>(dict, "reject_backoff_seconds")?,
+        "move_mode": extract_optional_string(dict, "move_mode", "fixed")?,
+        "move_trigger_grids": extract_value::<f64>(dict, "move_trigger_grids")?,
+        "max_position_qty": extract_value::<f64>(dict, "max_position_qty")?,
+        "max_notional": extract_value::<f64>(dict, "max_notional")?,
+        "stop_type": extract_optional_string(dict, "stop_type", "none")?,
+        "stop_loss_down_value": extract_value::<f64>(dict, "stop_loss_down_value")?,
+        "stop_loss_up_value": extract_value::<f64>(dict, "stop_loss_up_value")?,
+        "take_profit_pct": extract_value::<f64>(dict, "take_profit_pct")?,
+        "stop_loss_pct": extract_value::<f64>(dict, "stop_loss_pct")?,
+        "timeout_seconds": extract_value::<f64>(dict, "timeout_seconds")?,
+        "carried_mode": extract_optional_string(dict, "carried_mode", "none")?,
+        "carried_tp_price": extract_value::<f64>(dict, "carried_tp_price")?,
+        "fee_rate": extract_value::<f64>(dict, "fee_rate")?,
+    }))
+}
+
 fn validate_py_dict_keys(dict: &PyDict, context: &str, allowed: &[&str]) -> PyResult<()> {
     for (key, _value) in dict.iter() {
         let key = key
@@ -2118,6 +2187,10 @@ fn strategy_params_pair_from_dict(
         "trailing_grid_v7" => (
             trailing_grid_v7_strategy_params_from_dict(long_dict)?,
             trailing_grid_v7_strategy_params_from_dict(short_dict)?,
+        ),
+        "universal_grid" => (
+            universal_grid_strategy_params_from_dict(long_dict)?,
+            universal_grid_strategy_params_from_dict(short_dict)?,
         ),
         _ => {
             return Err(PyValueError::new_err(format!(

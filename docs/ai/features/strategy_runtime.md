@@ -80,6 +80,16 @@ Seed evaluation contract:
   original seed files, including for anchored fine-tuning, and must recover any exact seed result
   already flushed to durable history.
 
+`universal_grid` is searchable on the CPU backends only (`pymoo`/`deap`); the GPU screening
+proxy does not model its per-lot ledger and rejects the kind at startup. Genes exist only for
+the owning side's grid block (`direction_mode` picks the side; `neutral` uses the long copy),
+and candidates materialize that block identically on both sides. Leaves gated by fixed enums
+(`anchor_mode`, `move_mode`, `stop_type`, `carried_mode`) and the inactive direction's level
+count enter the vector only when active. The isolation-pinned outer layers (entry cooldown,
+HSL, unstuck, exposure-enforcer thresholds) are excluded from the vector entirely. Candidates
+whose sampled grid falls below venue minimums are penalized through the recoverable
+`InvalidStrategyParams` path instead of aborting the run.
+
 Timeframe-specific EMA spans use explicit horizon suffixes in canonical config names. Use `_1m`
 for 1-minute candle inputs and `_1h` for 1-hour candle inputs, for example
 `volatility_ema_span_1m`, `volatility_ema_span_1h`, `forager_volume_ema_span_1m`, and

@@ -706,13 +706,21 @@ def _is_recoverable_backtest_candidate_error(exc: BaseException) -> bool:
             pattern in message for pattern in _RECOVERABLE_BACKTEST_PANIC_PATTERNS
         )
     if isinstance(exc, ValueError):
-        return "hard-stop evaluation failed" in message and any(
+        if "hard-stop evaluation failed" in message and any(
             pattern in message
             for pattern in (
                 "equity must be finite and > 0",
                 "peak_strategy_equity must be finite and > 0",
             )
-        )
+        ):
+            return True
+        # Candidate-caused strategy parameter rejection (e.g. a
+        # universal_grid level whose decayed quantity falls below min_qty,
+        # or collapsed grid lines after tick rounding). Independent gene
+        # sampling can produce these combinations routinely, so the
+        # candidate is penalized and the search continues instead of the
+        # whole run dying on the first invalid vector.
+        return "InvalidStrategyParams" in message
     return False
 
 
@@ -1908,17 +1916,22 @@ class Evaluator:
         )
         for exchange in self.exchanges:
             self._ensure_attached(exchange)
-            payload = build_backtest_payload(
-                self.shared_hlcvs_np[exchange],
-                self.msss[exchange],
-                config,
-                exchange,
-                self.shared_btc_np[exchange],
-                self.timestamps.get(exchange),
-                metrics_only=True,
-                skip_btc_analysis=skip_btc_analysis,
-            )
             try:
+                # Payload preparation runs the orchestrator preflight, which
+                # rejects candidate-invalid strategy params (below-minimum
+                # grid levels, collapsed lines) before any candle steps.
+                # Those are penalized like execution failures below, not
+                # fatal to the run.
+                payload = build_backtest_payload(
+                    self.shared_hlcvs_np[exchange],
+                    self.msss[exchange],
+                    config,
+                    exchange,
+                    self.shared_btc_np[exchange],
+                    self.timestamps.get(exchange),
+                    metrics_only=True,
+                    skip_btc_analysis=skip_btc_analysis,
+                )
                 fills, equities_array, analysis = execute_backtest(payload, config)
             except BaseException as exc:
                 if not _is_recoverable_backtest_candidate_error(exc):
@@ -2291,8 +2304,13 @@ class SuiteEvaluator:
             _apply_config_overrides(scenario_config, ctx.overrides)
         from optimizer_overrides import (
             apply_coupled_unstuck_ema_spans,
+            sync_universal_grid_optimizer_params,
             unstuck_ema_spans_coupled,
         )
+
+        # A scenario override naming only the owning side must still land
+        # identically on both sides, exactly as candidate finalization does.
+        scenario_config = sync_universal_grid_optimizer_params(scenario_config)
 
         if unstuck_ema_spans_coupled(scenario_config):
             scenario_config = apply_coupled_unstuck_ema_spans(deepcopy(scenario_config))
@@ -2510,21 +2528,24 @@ class SuiteEvaluator:
                 )
 
                 phase_start = _profile_start(profile_enabled)
-                payload = build_backtest_payload(
-                    hlcvs_data,
-                    ctx.msss[exchange],
-                    scenario_config,
-                    exchange,
-                    btc_data,
-                    ctx.timestamps.get(exchange),
-                    coin_indices=coin_indices,
-                    metrics_only=True,
-                    skip_btc_analysis=skip_btc_analysis,
-                    runtime_config=runtime_config,
-                    execution_settings=execution_settings,
-                )
-                _profile_add(timings, "payload_build_ms", phase_start)
                 try:
+                    # Payload preparation includes the orchestrator
+                    # preflight; candidate-invalid strategy params are
+                    # penalized by the recoverable handler below.
+                    payload = build_backtest_payload(
+                        hlcvs_data,
+                        ctx.msss[exchange],
+                        scenario_config,
+                        exchange,
+                        btc_data,
+                        ctx.timestamps.get(exchange),
+                        coin_indices=coin_indices,
+                        metrics_only=True,
+                        skip_btc_analysis=skip_btc_analysis,
+                        runtime_config=runtime_config,
+                        execution_settings=execution_settings,
+                    )
+                    _profile_add(timings, "payload_build_ms", phase_start)
                     phase_start = _profile_start(profile_enabled)
                     fills, equities_array, analysis = execute_backtest(
                         payload, scenario_config
@@ -3455,6 +3476,54 @@ def _materialize_suite_run_contract(
             backtest[key] = deepcopy(suite_cfg[key])
 
 
+def _validate_universal_grid_optimizer_config(config: Dict[str, Any]) -> None:
+    """Fail fast on a universal_grid config the CPU optimizer cannot search.
+
+    The search itself is the generic exact-Rust path: genes map onto the
+    owning side's `universal_grid` block (see
+    `optimization.config_adapter`), candidates are materialized with the
+    identical block on both sides, and the backtest entry enforces the
+    isolation rules per candidate. What must be rejected up front is a
+    base config that already violates those rules (every candidate would
+    fail identically), a min-cost filter whose initial-qty projection does
+    not exist for this kind, the unstuck-span coupling override (the
+    strategy has no EMA spans and unstuck stays disabled), and the GPU
+    backend, whose screening proxy does not model the per-lot ledger.
+    """
+    from universal_grid_state import validate_orchestrator_isolation
+
+    try:
+        validate_orchestrator_isolation(config)
+    except ValueError as exc:
+        raise ValueError(f"universal_grid optimizer config rejected: {exc}") from exc
+    live_cfg = config.get("live", {}) or {}
+    if live_cfg.get("filter_by_min_effective_cost") is not False:
+        raise ValueError(
+            "universal_grid optimizer requires live.filter_by_min_effective_cost=false: "
+            "the strategy sizes every level itself, so the filter's initial-qty-pct "
+            "projection does not exist (live startup enforces the same rule)"
+        )
+    backtest_cfg = config.get("backtest", {}) or {}
+    if backtest_cfg.get("filter_by_min_effective_cost") is not False:
+        raise ValueError(
+            "universal_grid optimizer requires backtest.filter_by_min_effective_cost=false: "
+            "the strategy sizes every level itself, so the filter's initial-qty-pct "
+            "projection does not exist (the backtest entry enforces the same rule)"
+        )
+    if "couple_unstuck_ema_spans" in (config.get("optimize", {}).get("enable_overrides") or []):
+        raise ValueError(
+            "optimizer override 'couple_unstuck_ema_spans' is not supported for "
+            "universal_grid: the strategy has no EMA spans and runs with unstuck disabled"
+        )
+    backend = str(config.get("optimize", {}).get("backend", "")).strip().lower()
+    if backend == "gpu":
+        raise ValueError(
+            "universal_grid is not implemented by the GPU optimizer: the screening "
+            "proxy does not model the per-lot ledger. Use optimize.backend='pymoo' "
+            "or 'deap' for this configuration."
+        )
+
+
 def _run_gpu_preparation_preflight(
     config: Dict[str, Any], suite_cfg: Mapping[str, Any]
 ) -> None:
@@ -3805,9 +3874,9 @@ async def main():
 
     require_runtime_support(config, supported_modes=("coin", "pside", "unified"))
     config = parse_overrides(config, verbose=False)
-    if normalize_strategy_kind(config.get("live", {}).get("strategy_kind")) == "universal_grid":
-        raise ValueError("universal_grid is not supported by the optimizer")
     validate_optimizer_overrides(config.get("optimize", {}).get("enable_overrides", []))
+    if normalize_strategy_kind(config.get("live", {}).get("strategy_kind")) == "universal_grid":
+        _validate_universal_grid_optimizer_config(config)
     if "couple_unstuck_ema_spans" in (
         config.get("optimize", {}).get("enable_overrides") or []
     ):

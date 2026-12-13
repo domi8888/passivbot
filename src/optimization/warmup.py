@@ -9,7 +9,11 @@ from config.bot import normalize_forager_score_weights
 from config.optimize_bounds import flatten_optimize_bounds
 from config.param_paths import require_existing_config_path, resolve_dotted_config_path
 from config.shared_bot import flatten_shared_bot_side
-from optimizer_overrides import optimizer_overrides, materialize_coupled_scenario_spans
+from optimizer_overrides import (
+    optimizer_overrides,
+    materialize_coupled_scenario_spans,
+    sync_universal_grid_optimizer_params,
+)
 from optimization.bounds import Bound, enforce_bounds
 from optimization.config_adapter import (
     extract_bounds_tuple_list_from_config,
@@ -178,6 +182,10 @@ def _finalize_optimizer_vector_config(config: dict, overrides_list=None) -> dict
         forager_cfg = pside_cfg.get("forager")
         if isinstance(forager_cfg, dict):
             forager_cfg["score_weights"] = deepcopy(normalized)
+    # Runs after the generic overrides (an explicit mirror_short_from_long
+    # must not win over the owning side for a short-mode grid) so every
+    # candidate carries the identical owned block on both sides.
+    sync_universal_grid_optimizer_params(config)
     canonicalize_dead_optimizer_params(config)
     materialize_coupled_scenario_spans(config)
     from config.hsl import normalize_hsl

@@ -140,6 +140,45 @@ Example:
 }
 ```
 
+### Optimizing `universal_grid` On CPU Backends
+
+`live.strategy_kind: "universal_grid"` is searchable with the exact-Rust CPU
+backends (`pymoo` and `deap`). The GPU backend rejects it at startup: the
+screening proxy does not model the per-lot ledger, and an unmodeled proxy
+search is never substituted silently.
+
+The search space is shaped by the strategy's own rules:
+
+- Only the owning side's `bot.<side>.strategy.universal_grid` block carries
+  genes (`long` mode searches the long block, `short` mode the short block,
+  `neutral` the long block). Every candidate materializes that block
+  identically on both sides, as neutral mode requires and config sync
+  expects for the mirror copy.
+- Leaves gated by a fixed enum join the vector only when the gate is open:
+  `manual_anchor_price` needs `anchor_mode: "manual"`,
+  `move_trigger_grids` needs `move_mode: "follow"` or `"reset"`, the
+  `stop_loss_*_value` leaves need a non-`none` `stop_type`, and
+  `carried_tp_price` needs `carried_mode: "single_tp"`. The inactive
+  direction's level count is likewise excluded.
+- Outer-layer genes the isolation rules pin off never enter the vector:
+  entry cooldown, HSL, unstuck, and both exposure-enforcer thresholds. A
+  searched gene there would be inert at best and produce candidates the
+  backtest entry rejects at worst. The base config still has to satisfy
+  the full prerequisite checklist in [docs/universal_grid.md](universal_grid.md),
+  including both min-cost filters off; the optimizer validates it up front.
+- Cross-parameter validity is penalized, not fatal: a candidate whose
+  decayed deepest level falls below `min_qty`, whose `max_active_entries`
+  exceeds its level count (clamped at finalization), or whose grid lines
+  collapse after tick rounding scores as an invalid candidate and the
+  search continues.
+
+Default bounds in the strategy spec orient around the percentage-style
+knobs (`spacing_type: "fixed_pct"`, `qty_rule: "equity_pct"`) and keep
+sentinel-off leaves pinned at zero. A config searching `fixed_price`
+spacing or `fixed_quantity`/`fixed_notional` sizing must author its own
+`optimize.bounds` for those leaves, because one static range cannot serve
+a fraction and an absolute price or quantity at the same time.
+
 ### GPU Backend (Experimental)
 
 <a id="apple-mps-gpu-backend-experimental"></a>
@@ -549,6 +588,9 @@ The following boundaries are intentional rather than silent fallbacks:
 
 - `trailing_grid_v7` is outside the Apple MPS implementation. Use `optimize.backend: "pymoo"` or
   `"deap"` for it; GPU optimization never substitutes EMA Anchor or Trailing Martingale behavior.
+- `universal_grid` is likewise outside the Apple MPS implementation (the screening proxy does
+  not model its per-lot ledger). Use a CPU backend for it; see
+  [Optimizing `universal_grid` On CPU Backends](#optimizing-universal_grid-on-cpu-backends).
 - `backtest.btc_collateral_cap` must be zero. Positive BTC collateral changes the simulated
   account state and is not approximated by the screening proxy; use a CPU optimizer when it is
   required. BTC-denominated scoring with a zero collateral cap remains supported as described
