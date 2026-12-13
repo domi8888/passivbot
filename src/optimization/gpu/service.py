@@ -70,6 +70,7 @@ from optimization.gpu.model import (
     encode_hsl_panic_order_type,
     encode_tm_retracement_base_pct,
     flatten_trailing_martingale_params,
+    flatten_universal_grid_params,
     gpu_side_enabled,
     validate_hsl_signal_topology,
     validate_single_coin_hsl_signal_topology,
@@ -1812,6 +1813,7 @@ class MpsSingleCoinProxy:
         from optimization.gpu.mps_kernel import (
             MpsEmaAnchorRunner,
             MpsTrailingMartingaleRunner,
+            MpsUniversalGridRunner,
         )
 
         self._torch = torch
@@ -1845,8 +1847,8 @@ class MpsSingleCoinProxy:
         )
         if self.strategy_kind not in GPU_STRATEGY_PARAM_KEYS:
             raise ValueError(
-                "MPS single-coin proxy supports ema_anchor or "
-                f"trailing_martingale, got {self.strategy_kind!r}"
+                "MPS single-coin proxy supports ema_anchor, "
+                f"trailing_martingale, or universal_grid, got {self.strategy_kind!r}"
             )
         self.param_keys = GPU_STRATEGY_PARAM_KEYS[self.strategy_kind]
 
@@ -1900,6 +1902,13 @@ class MpsSingleCoinProxy:
             n_sides=enabled_side_count,
             max_candidate_bars=self.max_dispatch_candidate_bars,
         )
+        if self.strategy_kind == "universal_grid":
+            # The ledger kernel rescans lots/intents per candle, so its
+            # per-candidate cost is orders of magnitude above the EMA/TM
+            # kernels the candidate-bar envelope was tuned for. Cap the
+            # dispatch width (autotune trials cannot exceed it) so one
+            # dispatch stays well inside device time limits.
+            self.dispatch_batch_size = min(self.dispatch_batch_size, 64)
         hsl_enabled_sides = [
             side
             for side, bot in (("long", long_bot), ("short", short_bot))
@@ -1938,6 +1947,12 @@ class MpsSingleCoinProxy:
                 strategy = flatten_trailing_martingale_params(
                     strategy, flatten_shared_bot_side(config["bot"][side])
                 )
+            elif self.strategy_kind == "universal_grid":
+                strategy = flatten_universal_grid_params(strategy)
+                strategy["total_wallet_exposure_limit"] = float(
+                    risk["total_wallet_exposure_limit"]
+                )
+                strategy["n_positions"] = float(risk["n_positions"])
             else:
                 strategy["entry_cooldown_minutes"] = float(
                     config["bot"][side]["entry_cooldown"]["base_duration_minutes"] or 0.0
@@ -2107,6 +2122,8 @@ class MpsSingleCoinProxy:
         runner_cls = (
             MpsTrailingMartingaleRunner
             if self.strategy_kind == "trailing_martingale"
+            else MpsUniversalGridRunner
+            if self.strategy_kind == "universal_grid"
             else MpsEmaAnchorRunner
         )
         runner_kwargs = dict(
@@ -2709,6 +2726,13 @@ def _build_single_coin_override_params(
 ) -> tuple[dict[str, float], dict]:
     """Map the shared exact-last override ABI onto one directional row."""
 
+    if strategy_kind == "universal_grid":
+        if config.get("coin_overrides"):
+            raise ValueError(
+                "GPU universal_grid proxy does not model coin_overrides; "
+                "remove them or use the CPU optimizer"
+            )
+        return {}, {"values": {}, "exact_overrides": {}}
     if strategy_kind == "ema_anchor":
         matrix, contract = _build_multicoin_ema_coin_overrides(
             config=config,

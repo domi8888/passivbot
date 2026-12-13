@@ -3486,9 +3486,10 @@ def _validate_universal_grid_optimizer_config(config: Dict[str, Any]) -> None:
     isolation rules per candidate. What must be rejected up front is a
     base config that already violates those rules (every candidate would
     fail identically), a min-cost filter whose initial-qty projection does
-    not exist for this kind, the unstuck-span coupling override (the
-    strategy has no EMA spans and unstuck stays disabled), and the GPU
-    backend, whose screening proxy does not model the per-lot ledger.
+    not exist for this kind, and the unstuck-span coupling override (the
+    strategy has no EMA spans and unstuck stays disabled). The GPU backend
+    accepts the kind for single-coin long/short runs; its own scope checks
+    reject neutral mode, multi-coin universes, and carried positions.
     """
     from universal_grid_state import validate_orchestrator_isolation
 
@@ -3516,12 +3517,21 @@ def _validate_universal_grid_optimizer_config(config: Dict[str, Any]) -> None:
             "universal_grid: the strategy has no EMA spans and runs with unstuck disabled"
         )
     backend = str(config.get("optimize", {}).get("backend", "")).strip().lower()
-    if backend == "gpu":
-        raise ValueError(
-            "universal_grid is not implemented by the GPU optimizer: the screening "
-            "proxy does not model the per-lot ledger. Use optimize.backend='pymoo' "
-            "or 'deap' for this configuration."
-        )
+    if backend == "gpu" and "mirror_short_from_long" in (
+        config.get("optimize", {}).get("enable_overrides") or []
+    ):
+        # The GPU backend mirrors long genes into short candidate keys; for
+        # a short-mode grid the owning side is short, so mirroring would
+        # silently search the wrong block. The exact path re-syncs after
+        # the override, but keep the proxy search honest by rejecting it.
+        from optimizer_overrides import universal_grid_owner_side
+
+        if universal_grid_owner_side(config) == "short":
+            raise ValueError(
+                "GPU optimizer override 'mirror_short_from_long' is not supported "
+                "for short-mode universal_grid: the owning grid block is the short "
+                "side, so mirroring long genes would search the wrong block"
+            )
 
 
 def _run_gpu_preparation_preflight(

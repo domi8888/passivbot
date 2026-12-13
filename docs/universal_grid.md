@@ -6,8 +6,12 @@ anchor moves. The Rust kernel lives in `passivbot-rust/src/strategies/universal_
 the Python host only loads the ledger, feeds fills plus the actual open-order snapshot, and
 writes the returned ledger back.
 
-The strategy is **not** supported by the optimizer. `src/optimize.py` rejects this kind on
-both the CPU and GPU paths.
+The strategy is searchable by the optimizer on both paths: the CPU backends
+(`pymoo`/`deap`) evaluate candidates with exact Rust, and the GPU backend screens
+single-coin `long`/`short` runs with a Metal proxy kernel before exact validation.
+`neutral` mode, multi-coin universes, and `carried_mode=single_tp` stay on the CPU
+backends. See [optimizing.md](optimizing.md#optimizing-universal_grid)
+for the search-space shaping rules.
 
 ## Prerequisites (startup refuses to run without them)
 

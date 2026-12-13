@@ -438,9 +438,109 @@ TRAILING_MARTINGALE_MULTICOIN_BOUND_MAPS = {
     for side in ("long", "short")
 }
 
+_UNIVERSAL_GRID_SIDE_BOUND_SUFFIXES = {
+    "levels_down": "levels_down",
+    "levels_up": "levels_up",
+    "manual_anchor_price": "manual_anchor_price",
+    "spacing_value": "spacing_value",
+    "qty_value": "qty_value",
+    "qty_multiplier": "qty_multiplier",
+    "tp_grids": "tp_grids",
+    "max_active_tp": "max_active_tp",
+    "tp_cooldown_seconds": "tp_cooldown_seconds",
+    "max_active_entries": "max_active_entries",
+    "cooldown_seconds": "cooldown_seconds",
+    "reject_backoff_seconds": "reject_backoff_seconds",
+    "move_trigger_grids": "move_trigger_grids",
+    "max_position_qty": "max_position_qty",
+    "max_notional": "max_notional",
+    "stop_loss_down_value": "stop_loss_down_value",
+    "stop_loss_up_value": "stop_loss_up_value",
+    "take_profit_pct": "take_profit_pct",
+    "stop_loss_pct": "stop_loss_pct",
+    "timeout_seconds": "timeout_seconds",
+    "carried_tp_price": "carried_tp_price",
+    "fee_rate": "fee_rate",
+}
+
+UNIVERSAL_GRID_STRATEGY_BOUND_MAP = {
+    f"{side}_{bound_suffix}": f"{side}_{parameter}"
+    for side in ("long", "short")
+    for bound_suffix, parameter in _UNIVERSAL_GRID_SIDE_BOUND_SUFFIXES.items()
+}
+
+UNIVERSAL_GRID_BOUND_MAP = {
+    **UNIVERSAL_GRID_STRATEGY_BOUND_MAP,
+    **{
+        f"{side}_{bound_suffix}": f"{side}_{parameter}"
+        for side in ("long", "short")
+        for bound_suffix, parameter in {
+            "total_wallet_exposure_limit": "total_wallet_exposure_limit",
+            "n_positions": "n_positions",
+            "risk_we_excess_allowance_pct": "we_excess_allowance_pct",
+        }.items()
+    },
+}
+
+# Strategy leaves whose GPU genes exist only under a fixed-enum gate, and
+# the level count of the inactive direction. Mirrors the CPU shape filter
+# in optimization.config_adapter._universal_grid_excluded_bound.
+UNIVERSAL_GRID_GATED_LEAVES = (
+    "manual_anchor_price",
+    "move_trigger_grids",
+    "stop_loss_down_value",
+    "stop_loss_up_value",
+    "carried_tp_price",
+)
+
+
+def _universal_grid_bound_map(proxy_config: dict, bound_map: dict) -> dict:
+    """Restrict the static UG map to genes the CPU shape actually carries.
+
+    The optimizer shape contains only the owning side's grid block, and
+    only the leaves active under the fixed enums. Bound-map entries for
+    the mirrored side or gated leaves would fail the missing-bound check
+    even though their proxy values come from the mirrored/base block.
+    """
+    from optimizer_overrides import universal_grid_owner_side
+
+    owner = universal_grid_owner_side(proxy_config)
+    grid = (
+        ((proxy_config.get("bot") or {}).get(owner, {}).get("strategy") or {}).get(
+            "universal_grid"
+        )
+        or {}
+    )
+    mode = str(grid.get("direction_mode") or "long").strip().lower()
+    gated = set()
+    if str(grid.get("anchor_mode") or "").strip().lower() != "manual":
+        gated.add("manual_anchor_price")
+    if str(grid.get("move_mode") or "fixed").strip().lower() == "fixed":
+        gated.add("move_trigger_grids")
+    if str(grid.get("stop_type") or "none").strip().lower() == "none":
+        gated.update(("stop_loss_down_value", "stop_loss_up_value"))
+    if str(grid.get("carried_mode") or "none").strip().lower() != "single_tp":
+        gated.add("carried_tp_price")
+    if mode == "long":
+        gated.add("levels_up")
+    elif mode == "short":
+        gated.add("levels_down")
+    filtered = {}
+    for bound_key, parameter in bound_map.items():
+        if bound_key.startswith("hsl_") or "_hsl_" in bound_key:
+            continue
+        side, _, leaf = bound_key.partition("_")
+        if leaf in _UNIVERSAL_GRID_SIDE_BOUND_SUFFIXES:
+            if side != owner or leaf in gated:
+                continue
+        filtered[bound_key] = parameter
+    return filtered
+
+
 GPU_STRATEGY_BOUND_MAPS = {
     "ema_anchor": EMA_BOUND_MAP,
     "trailing_martingale": TRAILING_MARTINGALE_BOUND_MAP,
+    "universal_grid": UNIVERSAL_GRID_BOUND_MAP,
 }
 
 GPU_CAPABILITIES_DOC = "docs/optimizing.md#deliberate-current-limitations"
@@ -490,8 +590,9 @@ def _validate_gpu_static_scope(config: dict) -> str:
             else f"strategy_kind={strategy_kind!r} is not implemented by Apple MPS"
         )
         raise ValueError(
-            "Apple MPS GPU optimization supports live.strategy_kind=ema_anchor or "
-            f"trailing_martingale only; {detail}. Use optimize.backend='pymoo' or "
+            "Apple MPS GPU optimization supports live.strategy_kind=ema_anchor, "
+            f"trailing_martingale, or universal_grid (single coin, long/short) only; {detail}. "
+            "Use optimize.backend='pymoo' or "
             f"'deap' for this configuration. See {GPU_CAPABILITIES_DOC}."
         )
 
@@ -510,6 +611,63 @@ def _validate_gpu_static_scope(config: dict) -> str:
     return strategy_kind
 
 
+def _validate_universal_grid_gpu_scope(config: dict) -> None:
+    """Fail closed on universal_grid configs outside the single-coin proxy.
+
+    The proxy kernel models one active book (long or short), a flat start,
+    limit orders only, and the isolation layer exactly as configured: no
+    HSL, unstuck, TWEL enforcer, outer entry cooldown, price band, or
+    min-cost filter may rewrite grid orders. `neutral` needs the shared
+    two-book ledger and `carried_mode=single_tp` needs carried-position
+    accounting; both stay on the CPU backends for now.
+    """
+    from universal_grid_state import validate_orchestrator_isolation
+
+    try:
+        validate_orchestrator_isolation(config)
+    except ValueError as exc:
+        raise ValueError(f"GPU universal_grid config rejected: {exc}") from exc
+    if (config.get("backtest", {}) or {}).get("filter_by_min_effective_cost"):
+        raise ValueError(
+            "GPU universal_grid requires backtest.filter_by_min_effective_cost=false: "
+            "the strategy sizes every level itself, so the filter's initial-qty-pct "
+            "projection does not exist"
+        )
+    grid = (
+        ((config.get("bot") or {}).get("long", {}).get("strategy") or {}).get(
+            "universal_grid"
+        )
+        or {}
+    )
+    mode = str(grid.get("direction_mode") or "").strip().lower()
+    if mode == "neutral":
+        raise ValueError(
+            "GPU universal_grid supports long/short single-book runs only; "
+            "direction_mode=neutral needs the shared two-book ledger. "
+            "Use optimize.backend='pymoo' or 'deap' for neutral mode"
+        )
+    if str(grid.get("carried_mode") or "none").strip().lower() == "single_tp":
+        raise ValueError(
+            "GPU universal_grid does not model carried_mode=single_tp; "
+            "use optimize.backend='pymoo' or 'deap' for carried positions"
+        )
+    from config.optimize_bounds import flatten_optimize_bounds
+
+    flat_bounds = flatten_optimize_bounds(
+        config.get("optimize", {}).get("bounds"), strategy_kind="universal_grid"
+    )
+    for key in ("long_levels_down", "short_levels_up"):
+        raw = flat_bounds.get(key)
+        if isinstance(raw, (list, tuple)) and len(raw) >= 2:
+            high = float(raw[1])
+            if high > 256:
+                raise ValueError(
+                    f"GPU universal_grid level bound {key} high={high} exceeds the "
+                    "proxy ledger capacity of 256 levels; narrow the bound or "
+                    "use the CPU optimizer"
+                )
+
+
 def _validate_gpu_data_independent_scope(
     config: dict,
     *,
@@ -518,6 +676,8 @@ def _validate_gpu_data_independent_scope(
     """Validate GPU behavior which does not depend on prepared candles or coin count."""
 
     strategy_kind = _validate_gpu_static_scope(config)
+    if strategy_kind == "universal_grid":
+        _validate_universal_grid_gpu_scope(config)
     if bool(config.get("backtest", {}).get("suite_enabled")) and not allow_suite:
         raise ValueError("Apple MPS GPU scope validation requires allow_suite=True")
     if bool(config.get("backtest", {}).get("filter_by_min_effective_cost")):
@@ -595,6 +755,29 @@ def _validate_gpu_suite_override_paths(
 
     for dotted_path in overrides:
         resolved = require_existing_config_path(proxy_config, dotted_path)
+        if (
+            len(resolved) >= 5
+            and resolved[0] == "bot"
+            and resolved[1] in {"long", "short"}
+            and resolved[2] == "strategy"
+            and resolved[3] == "universal_grid"
+            and resolved[4]
+            in {
+                "direction_mode",
+                "anchor_mode",
+                "spacing_type",
+                "qty_rule",
+                "move_mode",
+                "stop_type",
+                "carried_mode",
+            }
+        ):
+            raise ValueError(
+                f"Apple MPS GPU suite scenario {label!r} override "
+                f"{dotted_path!r} changes a universal_grid fixed enum the proxy "
+                "kernel was packed for; move it into the base config or use "
+                "optimize.backend='pymoo' or 'deap'"
+            )
         bot_side_override = (
             len(resolved) >= 3
             and resolved[0] == "bot"
@@ -717,6 +900,11 @@ def _validate_gpu_optimizer_overrides(overrides_list, strategy_kind: str) -> set
         raise ValueError(
             "GPU optimizer override lossless_close_trailing requires "
             "live.strategy_kind='trailing_martingale'"
+        )
+    if "couple_unstuck_ema_spans" in overrides and strategy_kind == "universal_grid":
+        raise ValueError(
+            "GPU optimizer override couple_unstuck_ema_spans is not supported for "
+            "universal_grid: the strategy has no EMA spans and runs with unstuck disabled"
         )
     return overrides
 
@@ -1785,6 +1973,12 @@ def _validate_scope_config(
             if strategy_kind == "trailing_martingale":
                 _validate_tm_multicoin_market_runtime_scope(config, enabled_sides)
     if coin_count > 1:
+        if strategy_kind == "universal_grid":
+            raise ValueError(
+                "GPU universal_grid supports exactly one coin (the live strategy "
+                "is single-symbol); use optimize.backend='pymoo' or 'deap' for "
+                "multi-coin backtests"
+            )
         if coin_count > MPS_MULTICOIN_MAX_COINS:
             raise ValueError(
                 "Apple MPS GPU optimization supports at most "
@@ -4699,6 +4893,8 @@ def run_backend(
         bound_map = GPU_STRATEGY_BOUND_MAPS[strategy_kind]
 
     bound_map = _gpu_hsl_bound_map(proxy_config, bound_map)
+    if strategy_kind == "universal_grid":
+        bound_map = _universal_grid_bound_map(proxy_config, bound_map)
 
     if "couple_unstuck_ema_spans" in gpu_optimizer_overrides:
         from optimizer_overrides import COUPLED_UNSTUCK_EMA_BOUND_KEYS

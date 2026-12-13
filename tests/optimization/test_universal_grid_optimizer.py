@@ -224,10 +224,17 @@ def test_boundary_configs_pass_optimizer_validation():
     validate_optimizer_effective_configs(_ug_config())
 
 
-def test_optimizer_entry_validation_rejects_gpu_backend():
+def test_optimizer_entry_validation_accepts_gpu_backend():
     config = _ug_config()
     config["optimize"]["backend"] = "gpu"
-    with pytest.raises(ValueError, match="not implemented by the GPU optimizer"):
+    _validate_universal_grid_optimizer_config(config)
+
+
+def test_optimizer_entry_validation_rejects_gpu_mirror_for_short_mode():
+    config = _ug_config(direction_mode="short", levels_down=0, levels_up=12)
+    config["optimize"]["backend"] = "gpu"
+    config["optimize"]["enable_overrides"] = ["mirror_short_from_long"]
+    with pytest.raises(ValueError, match="mirror_short_from_long"):
         _validate_universal_grid_optimizer_config(config)
 
 

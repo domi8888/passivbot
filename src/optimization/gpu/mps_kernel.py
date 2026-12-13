@@ -47,6 +47,7 @@ from optimization.gpu.model import (
     TRAILING_MARTINGALE_COIN_OVERRIDE_PATHS,
     TRAILING_MARTINGALE_MULTICOIN_PARAM_KEYS,
     TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS,
+    UNIVERSAL_GRID_SINGLE_COIN_PARAM_KEYS,
     single_coin_shader_topology,
 )
 
@@ -2064,6 +2065,309 @@ class MpsEmaAnchorRunner:
             synchronize()
             self.last_profile["metric_decode_seconds"] = time.perf_counter() - finished
         return output
+
+
+@lru_cache(maxsize=4)
+def _universal_grid_shader_library():
+    gpu_device(torch)
+    import passivbot_rust
+
+    return compile_shader(passivbot_rust.mps_universal_grid_source_py())
+
+
+class MpsUniversalGridRunner:
+    """Persistent single-coin universal_grid screening runner.
+
+    The Metal kernel simulates the active book only (direction_mode picks
+    long or short; neutral and multi-coin topologies are rejected by the
+    backend scope validation before this runner is constructed). Output
+    buffers reuse the directional layout, so metric decoding and the
+    service combine logic are shared with the EMA/TM runners.
+    """
+
+    lot_cap = 256
+    intent_cap = 256
+    level_cap = 256
+    lot_stride = 8
+    intent_stride = 12
+
+    def __init__(
+        self,
+        market: ProxyMarket,
+        run: ProxyRun,
+        data: dict,
+        *,
+        long_enabled: bool = True,
+        short_enabled: bool = False,
+        hedge_mode: bool = True,
+        filter_by_min_effective_cost: bool = False,
+        max_realized_loss_pct: float = 1.0,
+        taker_fee: float | None = None,
+        market_order_slippage_pct: float = 0.0,
+        market_orders_allowed: bool = False,
+        market_order_near_touch_threshold: float = 0.001,
+        hsl_panic_market_long: bool = False,
+        hsl_panic_market_short: bool = False,
+        hsl_enabled: bool = False,
+        pnl_lookback_bars: int = 0,
+        hsl_ema_tail_enabled: bool = False,
+        hsl_raw_drawdown_enabled: bool = False,
+        hsl_raw_tail_enabled: bool = False,
+        recovery_distribution_enabled: bool = False,
+        btc_prices: np.ndarray | None = None,
+        btc_risk_enabled: bool | None = None,
+        equity_balance_diff_enabled: bool = False,
+        entry_interval_enabled: bool = False,
+    ):
+        unsupported = []
+        if filter_by_min_effective_cost:
+            unsupported.append("backtest.filter_by_min_effective_cost")
+        if hsl_enabled or hsl_ema_tail_enabled or hsl_raw_drawdown_enabled or hsl_raw_tail_enabled:
+            unsupported.append("HSL")
+        if recovery_distribution_enabled:
+            unsupported.append("strategy_eq_recovery_distribution metrics")
+        if btc_risk_enabled or equity_balance_diff_enabled:
+            unsupported.append("BTC-priced risk metrics")
+        if entry_interval_enabled:
+            unsupported.append("entry-interval metrics")
+        if market_orders_allowed:
+            unsupported.append("market orders (universal_grid requires limit-only)")
+        if unsupported:
+            raise ValueError(
+                "GPU universal_grid proxy does not support "
+                + ", ".join(unsupported)
+                + "; remove them or use the CPU optimizer"
+            )
+        self.market = market
+        self.run_config = run
+        self.interval_minutes = float(run.interval_ms) / 60_000.0
+        if (
+            not np.isfinite(self.interval_minutes)
+            or self.interval_minutes < 1.0
+            or not self.interval_minutes.is_integer()
+        ):
+            raise ValueError(
+                "MPS single-coin runner requires an integer candle interval "
+                "of at least one minute"
+            )
+        self.long_enabled = bool(long_enabled)
+        self.short_enabled = bool(short_enabled)
+        if not self.long_enabled and not self.short_enabled:
+            raise ValueError("MPS universal_grid proxy requires at least one enabled side")
+        self.hedge_mode = bool(hedge_mode)
+        self.shader_topology = "generic"
+        self.n = int(data["n"])
+        self.n_days = int(data["n_days"])
+        self.daily_cols = MPS_DAILY_COLS
+        self.bars = (
+            torch.stack(
+                [
+                    data["high_f"],
+                    data["low_f"],
+                    data["close_f"],
+                    data["log_range"],
+                    data["hour_log_range"],
+                ],
+                dim=1,
+            )
+            .to(dtype=torch.float32, device=gpu_device())
+            .contiguous()
+        )
+        self.flags = (
+            torch.stack(
+                [
+                    data["valid"].to(torch.int32),
+                    data["can_gen"].to(torch.int32),
+                    data["day_idx"].to(torch.int32),
+                    data["hour_valid"].to(torch.int32),
+                    data["high_fill_max_tick"].to(torch.int32),
+                    data["low_nonfill_max_tick"].to(torch.int32),
+                    data["touch_down_tick"].to(torch.int32),
+                    data["touch_up_tick"].to(torch.int32),
+                    data["touch_nearest_tick"].to(torch.int32),
+                    data["touch_min_qty_bits"].to(torch.int32),
+                    data["touch_min_qty_relation"].to(torch.int32),
+                ],
+                dim=1,
+            )
+            .to(device=gpu_device())
+            .contiguous()
+        )
+        liq_floor = max(0.0, run.starting_balance) * max(0.0, run.liquidation_threshold)
+        taker_fee = market.maker_fee if taker_fee is None else float(taker_fee)
+        self.settings = torch.tensor(
+            [
+                market.qty_step,
+                market.price_step,
+                market.min_qty,
+                market.min_cost,
+                market.c_mult,
+                market.maker_fee,
+                run.starting_balance,
+                liq_floor,
+                run.interval_ms,
+                float(self.long_enabled),
+                float(self.short_enabled),
+                float(self.hedge_mode),
+                0.0,
+                data["max_effective_min_cost"],
+                _encode_max_realized_loss_pct(float(max_realized_loss_pct)),
+                taker_fee,
+                float(market_order_slippage_pct),
+                0.0,
+                0.0,
+                0.0,
+                float(market_order_near_touch_threshold),
+            ],
+            dtype=torch.float32,
+            device=gpu_device(),
+        )
+        self._buffers: dict[int, tuple] = {}
+        self._sizes: dict[tuple, torch.Tensor] = {}
+        self.last_profile: dict[str, float | int | bool] = {}
+
+    def _pack_params(self, params: np.ndarray) -> np.ndarray:
+        width = len(UNIVERSAL_GRID_SINGLE_COIN_PARAM_KEYS)
+        if params.ndim != 2 or params.shape[1] != width * 2:
+            got = params.shape[1] if params.ndim == 2 else params.shape
+            raise ValueError(
+                f"expected universal_grid parameter matrix with {width * 2} columns, got {got}"
+            )
+        if not np.isfinite(params).all():
+            raise ValueError("GPU universal_grid parameters must be finite")
+        direction = params[:, UNIVERSAL_GRID_SINGLE_COIN_PARAM_KEYS.index("direction_mode_code")]
+        levels_down = params[:, UNIVERSAL_GRID_SINGLE_COIN_PARAM_KEYS.index("levels_down")]
+        levels_up = params[:, width + UNIVERSAL_GRID_SINGLE_COIN_PARAM_KEYS.index("levels_up")]
+        levels = np.where(direction < 0.5, levels_down, levels_up)
+        if np.any(levels < 1) or np.any(levels > self.level_cap):
+            raise ValueError(
+                f"GPU universal_grid requires the active level count within "
+                f"[1, {self.level_cap}]; got max {float(levels.max()) if levels.size else 0}"
+            )
+        return np.ascontiguousarray(params, dtype=np.float32)
+
+    def _output_buffers(self, batch_size: int):
+        if batch_size not in self._buffers:
+            self._buffers = {
+                batch_size: (
+                    torch.zeros(
+                        (batch_size, self.n_days, self.daily_cols),
+                        dtype=torch.float32,
+                        device=gpu_device(),
+                    ),
+                    torch.zeros(
+                        (batch_size, MPS_DIRECTIONAL_BASE_SCALAR_COLS),
+                        dtype=torch.float32,
+                        device=gpu_device(),
+                    ),
+                    torch.zeros(
+                        (batch_size, GAP_BINS), dtype=torch.int32, device=gpu_device()
+                    ),
+                    torch.zeros(
+                        (batch_size, self.lot_cap * self.lot_stride),
+                        dtype=torch.float32,
+                        device=gpu_device(),
+                    ),
+                    torch.zeros(
+                        (batch_size, self.intent_cap * self.intent_stride),
+                        dtype=torch.float32,
+                        device=gpu_device(),
+                    ),
+                    torch.zeros(
+                        (batch_size, self.level_cap),
+                        dtype=torch.float32,
+                        device=gpu_device(),
+                    ),
+                )
+            }
+        else:
+            for buffer in self._buffers[batch_size]:
+                buffer.zero_()
+        self._buffers[batch_size][0][:, :, 1].fill_(float("inf"))
+        return self._buffers[batch_size]
+
+    def _single_coin_size_values(self, batch_size: int, *, end_step: int | None = None):
+        effective_end_step = self.n if end_step is None else int(end_step)
+        if not 3 <= effective_end_step <= self.n:
+            raise ValueError(
+                "single-coin MPS end_step must be between 3 and the full candle "
+                f"count {self.n}, got {effective_end_step}"
+            )
+        return [
+            int(batch_size),
+            effective_end_step,
+            self.n_days,
+            len(UNIVERSAL_GRID_SINGLE_COIN_PARAM_KEYS) * 2,
+            self.run_config.first_valid_idx,
+            0,
+            self.run_config.last_valid_idx,
+            self.lot_cap,
+            self.intent_cap,
+            self.level_cap,
+        ]
+
+    def run(
+        self,
+        params: np.ndarray,
+        *,
+        profile: bool = False,
+        end_step: int | None = None,
+    ) -> dict:
+        matrix = self._pack_params(params)
+        params_gpu = torch.as_tensor(matrix, device=gpu_device())
+        batch_size = int(matrix.shape[0])
+        if batch_size == 0:
+            raise ValueError("GPU universal_grid proxy requires at least one candidate")
+        daily, scalars, gaps, lots, intents, retry = self._output_buffers(batch_size)
+        effective_end_step = self.n if end_step is None else int(end_step)
+        sizes_key = (batch_size, effective_end_step)
+        if sizes_key not in self._sizes:
+            self._sizes[sizes_key] = torch.tensor(
+                self._single_coin_size_values(batch_size, end_step=effective_end_step),
+                dtype=torch.int32,
+                device=gpu_device(),
+            )
+        library, _cold = _cached_library_with_miss(_universal_grid_shader_library)
+        library.passivbot_universal_grid(
+            self.bars,
+            self.flags,
+            params_gpu,
+            self.settings,
+            self._sizes[sizes_key],
+            lots,
+            intents,
+            retry,
+            daily,
+            scalars,
+            gaps,
+            threads=(batch_size, 1, 1),
+        )
+        wait_for_cuda_stream()
+        # A thread that never reached the scalar epilogue (killed dispatch,
+        # e.g. an MPS watchdog timeout on an oversized batch) leaves the
+        # zero-initialized buffer untouched: first_eq/last_eq stay 0 here,
+        # while a completed kernel always writes -1 or a real step. Fail
+        # loudly instead of feeding fabricated flat metrics to the drift
+        # monitor.
+        if bool(((scalars[:, 7] == 0.0) & (scalars[:, 8] == 0.0)).any()):
+            raise RuntimeError(
+                "GPU universal_grid dispatch left unwritten candidate rows "
+                f"(batch={batch_size}); the kernel dispatch likely exceeded "
+                "the device time limit. Reduce the GPU batch size or level "
+                "bounds, or use the CPU optimizer"
+            )
+        if bool((scalars[:, 9] == -5.0).any()):
+            raise RuntimeError(
+                "GPU universal_grid ledger capacity exceeded "
+                f"(lot/intent cap {self.lot_cap}/{self.intent_cap}); "
+                "reduce level bounds or use the CPU optimizer"
+            )
+        self.last_profile = {}
+        return _decode_directional_outputs(daily, scalars, gaps)
+
+    def release_replay_scratch(self):
+        self._buffers = {}
+        self._sizes = {}
 
 
 class MpsEmaAnchorMulticoinRunner:

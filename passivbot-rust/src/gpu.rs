@@ -32,6 +32,7 @@ const MPS_TRAILING_MARTINGALE_MULTICOIN_BODY: &str =
     include_str!("gpu/mps_trailing_martingale_multicoin.metal");
 const MPS_STRATEGY_EQ_RECOVERY_DISTRIBUTION_SOURCE: &str =
     include_str!("gpu/mps_strategy_eq_recovery_distribution.metal");
+const MPS_UNIVERSAL_GRID_BODY: &str = include_str!("gpu/mps_universal_grid.metal");
 const MPS_TRAILING_LONG_NO_HSL_PREAMBLE: &str =
     "#define PASSIVBOT_TRAILING_LONG_ONLY 1\n#define PASSIVBOT_TRAILING_HSL_DISABLED 1\n";
 const MPS_TRAILING_SHORT_NO_HSL_PREAMBLE: &str =
@@ -141,6 +142,11 @@ pub static MPS_TRAILING_MARTINGALE_SHORT_NO_HSL_SOURCE: LazyLock<String> =
     LazyLock::new(|| compose_trailing_topology_source(MPS_TRAILING_SHORT_NO_HSL_PREAMBLE));
 pub static MPS_TRAILING_MARTINGALE_MULTICOIN_SOURCE: LazyLock<String> =
     LazyLock::new(|| compose_multicoin_source(MPS_TRAILING_MARTINGALE_MULTICOIN_BODY));
+// The universal_grid kernel is self-contained: the strategy forbids HSL,
+// unstuck, and the outer entry cooldown, so there are no shared-common
+// sections to compose into it.
+pub static MPS_UNIVERSAL_GRID_SOURCE: LazyLock<String> =
+    LazyLock::new(|| MPS_UNIVERSAL_GRID_BODY.to_string());
 
 pub fn mps_ema_anchor_source() -> &'static str {
     MPS_EMA_ANCHOR_SOURCE.as_str()
@@ -188,6 +194,10 @@ pub fn mps_trailing_martingale_multicoin_source() -> &'static str {
 
 pub fn mps_strategy_eq_recovery_distribution_source() -> &'static str {
     MPS_STRATEGY_EQ_RECOVERY_DISTRIBUTION_SOURCE
+}
+
+pub fn mps_universal_grid_source() -> &'static str {
+    MPS_UNIVERSAL_GRID_SOURCE.as_str()
 }
 
 #[cfg(test)]
@@ -441,6 +451,19 @@ mod tests {
         assert!(source.contains("const float fee = close_qty * close_price * c_mult * taker_fee"));
         assert!(source.contains("record_hsl_panic_fill("));
         assert!(source.contains("if (gen && !forced_delist_closed_any)"));
+    }
+
+    #[test]
+    fn universal_grid_source_exposes_expected_kernel_contract() {
+        // The universal_grid kernel is intentionally self-contained: the
+        // strategy forbids HSL/unstuck/entry-cooldown at the config layer,
+        // so there are no shared-common sections to compose into it.
+        let source = mps_universal_grid_source();
+        assert!(source.contains("kernel void passivbot_universal_grid("));
+        assert!(source.contains("passivbot_universal_grid_impl("));
+        assert!(!source.contains(MPS_HSL_MARKER));
+        assert!(!source.contains("struct HslState"));
+        assert!(source.contains("thread_position_in_grid"));
     }
 
     #[test]

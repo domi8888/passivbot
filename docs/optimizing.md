@@ -140,12 +140,22 @@ Example:
 }
 ```
 
-### Optimizing `universal_grid` On CPU Backends
+### Optimizing `universal_grid`
 
 `live.strategy_kind: "universal_grid"` is searchable with the exact-Rust CPU
-backends (`pymoo` and `deap`). The GPU backend rejects it at startup: the
-screening proxy does not model the per-lot ledger, and an unmodeled proxy
-search is never substituted silently.
+backends (`pymoo` and `deap`) and with the GPU backend for single-coin
+`long`/`short` runs. The GPU proxy is a dedicated Metal kernel
+(`mps_universal_grid.metal`) that simulates the per-lot ledger, entry/TP gates,
+anchor moves, and exit triggers against the same candle cadence as the exact
+backtest; every accepted candidate still comes from exact Rust validation. The
+GPU scope is deliberately narrower than the CPU one and fails closed at startup
+for: `direction_mode: "neutral"` (needs the shared two-book ledger),
+`carried_mode: "single_tp"`, more than one prepared coin, BTC-priced risk /
+equity-balance-diff / recovery-distribution / entry-interval metrics, suite
+scenarios that override a fixed `universal_grid` enum, per-coin overrides, and
+level bounds above the proxy ledger capacity of 256. The ledger kernel rescans
+lots/intents each candle, so its single-coin dispatch width is capped at 64
+candidates regardless of the generic candidate-bar envelope.
 
 The search space is shaped by the strategy's own rules:
 
@@ -588,9 +598,9 @@ The following boundaries are intentional rather than silent fallbacks:
 
 - `trailing_grid_v7` is outside the Apple MPS implementation. Use `optimize.backend: "pymoo"` or
   `"deap"` for it; GPU optimization never substitutes EMA Anchor or Trailing Martingale behavior.
-- `universal_grid` is likewise outside the Apple MPS implementation (the screening proxy does
-  not model its per-lot ledger). Use a CPU backend for it; see
-  [Optimizing `universal_grid` On CPU Backends](#optimizing-universal_grid-on-cpu-backends).
+- `universal_grid` GPU screening covers single-coin `long`/`short` runs only. `neutral`
+  mode, multi-coin universes, and `carried_mode=single_tp` stay on the CPU backends; see
+  [Optimizing `universal_grid`](#optimizing-universal_grid).
 - `backtest.btc_collateral_cap` must be zero. Positive BTC collateral changes the simulated
   account state and is not approximated by the screening proxy; use a CPU optimizer when it is
   required. BTC-denominated scoring with a zero collateral cap remains supported as described

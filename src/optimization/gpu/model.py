@@ -417,9 +417,109 @@ def encode_tm_retracement_base_pct(value) -> np.float32:
     return encoded
 
 
+# universal_grid single-coin row layout. The first block mirrors the flat
+# numeric strategy params; the encoded enums follow so the Metal kernel
+# never has to interpret strings, and the shared exposure/entry-gate
+# leaves close the row. The same row is packed for both sides (owning
+# side's values searched, mirror side materialized by the exact path);
+# both blocks stay in the matrix because the directional ABI is symmetric.
+UNIVERSAL_GRID_SINGLE_COIN_PARAM_KEYS = (
+    "levels_down",
+    "levels_up",
+    "manual_anchor_price",
+    "spacing_value",
+    "qty_value",
+    "qty_multiplier",
+    "tp_grids",
+    "max_active_tp",
+    "tp_cooldown_seconds",
+    "max_active_entries",
+    "cooldown_seconds",
+    "reject_backoff_seconds",
+    "move_trigger_grids",
+    "max_position_qty",
+    "max_notional",
+    "stop_loss_down_value",
+    "stop_loss_up_value",
+    "take_profit_pct",
+    "stop_loss_pct",
+    "timeout_seconds",
+    "carried_tp_price",
+    "fee_rate",
+    "direction_mode_code",
+    "anchor_mode_code",
+    "spacing_type_code",
+    "qty_rule_code",
+    "move_mode_code",
+    "stop_type_code",
+    "carried_mode_code",
+    "total_wallet_exposure_limit",
+    "we_excess_allowance_pct",
+    "twel_enforcer_threshold",
+    "twel_entry_gate_enabled",
+    "n_positions",
+)
+
+UNIVERSAL_GRID_DIRECTION_MODE_CODES = {"long": 0.0, "short": 1.0, "neutral": 2.0}
+UNIVERSAL_GRID_ANCHOR_MODE_CODES = {"auto_mid": 0.0, "manual": 1.0}
+UNIVERSAL_GRID_SPACING_TYPE_CODES = {"fixed_price": 0.0, "fixed_pct": 1.0}
+UNIVERSAL_GRID_QTY_RULE_CODES = {
+    "fixed_quantity": 0.0,
+    "fixed_notional": 1.0,
+    "equity_pct": 2.0,
+}
+UNIVERSAL_GRID_MOVE_MODE_CODES = {"fixed": 0.0, "follow": 1.0, "reset": 2.0}
+UNIVERSAL_GRID_STOP_TYPE_CODES = {
+    "none": 0.0,
+    "grids_from_anchor": 1.0,
+    "pct_from_anchor": 2.0,
+    "absolute_price": 3.0,
+}
+UNIVERSAL_GRID_CARRIED_MODE_CODES = {"none": 0.0, "ignore": 1.0, "single_tp": 2.0}
+
+
+def _ug_enum_code(block: dict, field: str, codes: dict, default) -> float:
+    value = str(block.get(field, default)).strip().lower()
+    if value not in codes:
+        raise ValueError(
+            f"GPU universal_grid requires {field} in {sorted(codes)}, got {value!r}"
+        )
+    return codes[value]
+
+
+def flatten_universal_grid_params(strategy: dict) -> dict:
+    """Encode a config universal_grid block into the Metal row contract."""
+    flattened = {}
+    for key in UNIVERSAL_GRID_SINGLE_COIN_PARAM_KEYS[:22]:
+        flattened[key] = strategy.get(key)
+    flattened["direction_mode_code"] = _ug_enum_code(
+        strategy, "direction_mode", UNIVERSAL_GRID_DIRECTION_MODE_CODES, "long"
+    )
+    flattened["anchor_mode_code"] = _ug_enum_code(
+        strategy, "anchor_mode", UNIVERSAL_GRID_ANCHOR_MODE_CODES, "auto_mid"
+    )
+    flattened["spacing_type_code"] = _ug_enum_code(
+        strategy, "spacing_type", UNIVERSAL_GRID_SPACING_TYPE_CODES, "fixed_price"
+    )
+    flattened["qty_rule_code"] = _ug_enum_code(
+        strategy, "qty_rule", UNIVERSAL_GRID_QTY_RULE_CODES, "fixed_quantity"
+    )
+    flattened["move_mode_code"] = _ug_enum_code(
+        strategy, "move_mode", UNIVERSAL_GRID_MOVE_MODE_CODES, "fixed"
+    )
+    flattened["stop_type_code"] = _ug_enum_code(
+        strategy, "stop_type", UNIVERSAL_GRID_STOP_TYPE_CODES, "none"
+    )
+    flattened["carried_mode_code"] = _ug_enum_code(
+        strategy, "carried_mode", UNIVERSAL_GRID_CARRIED_MODE_CODES, "none"
+    )
+    return flattened
+
+
 GPU_STRATEGY_PARAM_KEYS = {
     "ema_anchor": EMA_ANCHOR_SINGLE_COIN_PARAM_KEYS,
     "trailing_martingale": TRAILING_MARTINGALE_SINGLE_COIN_PARAM_KEYS,
+    "universal_grid": UNIVERSAL_GRID_SINGLE_COIN_PARAM_KEYS,
 }
 
 

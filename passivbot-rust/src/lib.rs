@@ -105,6 +105,11 @@ fn mps_strategy_eq_recovery_distribution_source_py() -> &'static str {
     gpu::mps_strategy_eq_recovery_distribution_source()
 }
 
+#[pyfunction]
+fn mps_universal_grid_source_py() -> &'static str {
+    gpu::mps_universal_grid_source()
+}
+
 /// A Python module implemented in Rust.
 #[pymodule]
 fn passivbot_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -164,6 +169,7 @@ fn passivbot_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
         mps_strategy_eq_recovery_distribution_source_py,
         m
     )?)?;
+    m.add_function(wrap_pyfunction!(mps_universal_grid_source_py, m)?)?;
     m.add_function(wrap_pyfunction!(utils::gpu_decimal_metadata_py, m)?)?;
     m.add_function(wrap_pyfunction!(round_, m)?)?;
     m.add_function(wrap_pyfunction!(round_up, m)?)?;

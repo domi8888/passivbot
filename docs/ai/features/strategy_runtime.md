@@ -80,8 +80,15 @@ Seed evaluation contract:
   original seed files, including for anchored fine-tuning, and must recover any exact seed result
   already flushed to durable history.
 
-`universal_grid` is searchable on the CPU backends only (`pymoo`/`deap`); the GPU screening
-proxy does not model its per-lot ledger and rejects the kind at startup. Genes exist only for
+`universal_grid` is searchable on the CPU backends and, for single-coin `long`/`short`
+runs, on the GPU backend: the Metal proxy kernel (`mps_universal_grid.metal`, shared with
+CUDA via the usual transpiler) simulates the per-lot ledger, entry/TP gates, anchor moves,
+and exits at the exact backtest's candle cadence, with exact Rust validation authoritative.
+Neutral mode, multi-coin universes, `carried_mode=single_tp`, per-coin overrides, and the
+BTC-priced/recovery/entry-interval metric families stay CPU-only and fail closed in GPU
+scope validation. The ledger kernel's per-candle rescans make its dispatch cost far above
+the EMA/TM kernels, so its single-coin dispatch width is capped at 64 and the runner fails
+loudly if a dispatch leaves unwritten rows. Genes exist only for
 the owning side's grid block (`direction_mode` picks the side; `neutral` uses the long copy),
 and candidates materialize that block identically on both sides. Leaves gated by fixed enums
 (`anchor_mode`, `move_mode`, `stop_type`, `carried_mode`) and the inactive direction's level
