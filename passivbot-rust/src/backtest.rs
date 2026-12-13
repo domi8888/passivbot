@@ -6191,6 +6191,153 @@ mod tests {
     }
 
     #[test]
+    fn universal_grid_backtest_ema_gate_controls_first_entries() {
+        // Flat price at 100 keeps every EMA at 100. With dist=0 the reference
+        // sits exactly on the band edge and the first entries deploy; with
+        // dist=0.01 the edge is 99.0 and nothing may be placed. This exercises
+        // the backtest EMA plumbing (accumulators sized by strategy_ema_spans,
+        // bands derived per bar), not just the kernel gate.
+        let bars = 30usize;
+        let mut values = Vec::new();
+        for _ in 0..bars {
+            values.extend([100.0, 100.0, 100.0, 1.0]);
+        }
+        let hlcvs = Array3::from_shape_vec((bars, 1, 4), values).unwrap();
+        let btc_usd_prices = Array1::from_vec(vec![20_000.0; bars]);
+
+        let run = |dist: f64| -> crate::strategies::universal_grid::GridLedger {
+            let mut bp_pair = BotParamsPair::default();
+            bp_pair.long.n_positions = 1;
+            bp_pair.long.total_wallet_exposure_limit = 1.0;
+            bp_pair.long.wallet_exposure_limit = 1.0;
+            bp_pair.long.risk_entry_cooldown_minutes = 0.0;
+            bp_pair.short.n_positions = 0;
+            bp_pair.short.total_wallet_exposure_limit = 0.0;
+            bp_pair.short.wallet_exposure_limit = 0.0;
+
+            let params = serde_json::json!({
+                "direction_mode": "long",
+                "levels_down": 5,
+                "levels_up": 0,
+                "anchor_mode": "manual",
+                "manual_anchor_price": 100,
+                "spacing_type": "fixed_price",
+                "spacing_value": 1,
+                "qty_rule": "fixed_quantity",
+                "qty_value": 0.1,
+                "qty_multiplier": 1,
+                "tp_grids": 1,
+                "max_active_tp": 1,
+                "tp_cooldown_seconds": 60,
+                "max_active_entries": 3,
+                "cooldown_seconds": 300,
+                "reject_backoff_seconds": 1,
+                "move_mode": "fixed",
+                "move_trigger_grids": 0,
+                "max_position_qty": 0,
+                "max_notional": 0,
+                "stop_type": "none",
+                "stop_loss_down_value": 0,
+                "stop_loss_up_value": 0,
+                "take_profit_pct": 0,
+                "stop_loss_pct": 0,
+                "timeout_seconds": 0,
+                "carried_mode": "none",
+                "carried_tp_price": 0,
+                "fee_rate": 0,
+                "ema_gate_mode": "initial",
+                "ema_span_0": 2,
+                "ema_span_1": 3,
+                "initial_ema_dist": dist
+            });
+            let strategy_params = StrategyParamsPairValue {
+                long: params.clone(),
+                short: params,
+            };
+            let backtest_params = BacktestParams {
+                starting_balance: 1_000.0,
+                maker_fee: 0.0,
+                taker_fee: 0.00055,
+                coins: vec!["TEST".to_string()],
+                active_coin_indices: None,
+                first_timestamp_ms: 0,
+                requested_start_timestamp_ms: 0,
+                first_valid_indices: vec![0],
+                last_valid_indices: vec![bars - 1],
+                warmup_minutes: vec![0],
+                trade_start_indices: vec![0],
+                global_warmup_bars: 0,
+                btc_collateral_cap: 0.0,
+                btc_collateral_ltv_cap: None,
+                metrics_only: false,
+                hsl_detailed_report: false,
+                skip_btc_analysis: true,
+                filter_by_min_effective_cost: false,
+                dynamic_wel_by_tradability: false,
+                hedge_mode: true,
+                max_realized_loss_pct: 1.0,
+                pnls_max_lookback_days: 30.0,
+                liquidation_threshold: 0.05,
+                equity_hard_stop_loss: EquityHardStopLossConfig::default(),
+                market_orders_allowed: false,
+                market_order_near_touch_threshold: 0.001,
+                market_order_slippage_pct: 0.0005,
+                limit_order_fill_buffer_pct: 0.0,
+                forager_score_hysteresis_pct: 0.0,
+                candle_interval_minutes: 1,
+            };
+            let exchange = ExchangeParams {
+                qty_step: 0.01,
+                price_step: 0.01,
+                min_qty: 0.0,
+                min_cost: 0.0,
+                c_mult: 1.0,
+                maker_fee: 0.0,
+                taker_fee: 0.00055,
+            };
+            let mut bt = Backtest::new_with_strategy_params(
+                hlcvs.view(),
+                btc_usd_prices.view(),
+                crate::strategies::StrategyKind::UniversalGrid,
+                vec![bp_pair],
+                vec![strategy_params],
+                vec![exchange],
+                &backtest_params,
+            );
+            bt.run().expect("universal grid backtest must run");
+            bt.grid_ledger_long[0]
+                .clone()
+                .expect("grid ledger must be written back")
+        };
+
+        let entry_count = |ledger: &crate::strategies::universal_grid::GridLedger| {
+            ledger
+                .intents
+                .iter()
+                .filter(|intent| {
+                    intent.kind == crate::strategies::universal_grid::IntentKind::Entry
+                })
+                .count()
+        };
+        let allowed = run(0.0);
+        assert_eq!(
+            allowed.phase,
+            crate::strategies::universal_grid::GridPhase::Running
+        );
+        assert_eq!(
+            entry_count(&allowed),
+            3,
+            "at the band edge the first entries must deploy in the backtest"
+        );
+        let blocked = run(0.01);
+        assert_eq!(
+            entry_count(&blocked),
+            0,
+            "above the band edge the backtest must place no first entries"
+        );
+    }
+
+    #[test]
     fn trailing_grid_v7_fills_unstuck_and_trailing_close_in_same_candle() {
         let hlcvs = Array3::from_shape_vec(
             (2, 1, 4),
