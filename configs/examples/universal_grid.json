@@ -54,7 +54,11 @@
           "timeout_seconds": 0,
           "carried_mode": "none",
           "carried_tp_price": 0,
-          "fee_rate": 0
+          "fee_rate": 0,
+          "ema_gate_mode": "disabled",
+          "ema_span_0": 0,
+          "ema_span_1": 0,
+          "initial_ema_dist": 0
         }
       }
     },
@@ -93,7 +97,11 @@
           "timeout_seconds": 0,
           "carried_mode": "none",
           "carried_tp_price": 0,
-          "fee_rate": 0
+          "fee_rate": 0,
+          "ema_gate_mode": "disabled",
+          "ema_span_0": 0,
+          "ema_span_1": 0,
+          "initial_ema_dist": 0
         }
       }
     }

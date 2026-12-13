@@ -2722,7 +2722,13 @@ mod core {
             }
             StrategyParams::EmaAnchor(_) => wants_entries || wants_closes,
             StrategyParams::TrailingGridV7(_) => wants_entries,
-            StrategyParams::UniversalGrid(_) => false,
+            StrategyParams::UniversalGrid(params) => {
+                // The initial EMA gate reads the bands; derive them whenever
+                // entries are wanted and the gate is on. Missing spans then
+                // fail loudly as MissingEma instead of silently not gating,
+                // and warmup (which probes the same spans) supplies them.
+                wants_entries && params.ema_gate_mode.gates_initial()
+            }
         }
     }
 

@@ -6,6 +6,11 @@ since the latest release tag; these features may already be available when insta
 
 ## Unreleased
 
+- Add an optional EMA initial gate to `universal_grid` (`ema_gate_mode: "initial"`,
+  mirroring trailing_martingale): while a side has nothing filled yet, fresh entries wait
+  until the reference price reaches the EMA band edge (`ema_span_0`/`ema_span_1` bands,
+  `initial_ema_dist` past the edge). The gate lifts after the first fill and never
+  cancels already-resting orders.
 - Add `universal_grid`, a fourth Rust strategy kind: passive per-symbol grid with a
   per-lot ledger, frozen take-profit prices, entry/TP rate gates, optional anchor moves,
   and `long`/`short`/`neutral` direction modes. CPU optimizer backends (`pymoo`/`deap`)

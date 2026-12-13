@@ -1,8 +1,8 @@
 //! Per-side grid ledger. Open orders are reconciled from the exchange snapshot
 //! each cycle; the ledger keeps lots, gates, and the anchor generation.
 
-use crate::strategies::{StrategyRequest, StrategySide};
-use crate::types::{ExchangeParams, Order, OrderBook, OrderType};
+use crate::strategies::{EmaGateMode, StrategyRequest, StrategySide};
+use crate::types::{EMABands, ExchangeParams, Order, OrderBook, OrderType};
 use serde::{Deserialize, Serialize};
 
 const QTY_EPS: f64 = 1e-9;
@@ -114,6 +114,25 @@ pub struct UniversalGridParams {
     pub carried_mode: CarriedMode,
     pub carried_tp_price: f64,
     pub fee_rate: f64,
+    /// First-entry EMA gate, mirroring trailing_martingale's `initial` mode:
+    /// while a side has no lot, nothing carried and nothing filled yet, fresh
+    /// entries are only placed once the reference price has reached the EMA
+    /// band edge (long: at or below `ema_bands.lower * (1 - dist)`; short:
+    /// at or above `ema_bands.upper * (1 + dist)`). The shared enum's own
+    /// default is `Initial`, so absence must explicitly mean `Disabled` to
+    /// keep configs written before this gate existed working unchanged.
+    #[serde(default = "default_ema_gate_disabled")]
+    pub ema_gate_mode: EmaGateMode,
+    #[serde(default)]
+    pub ema_span_0: f64,
+    #[serde(default)]
+    pub ema_span_1: f64,
+    #[serde(default)]
+    pub initial_ema_dist: f64,
+}
+
+fn default_ema_gate_disabled() -> EmaGateMode {
+    EmaGateMode::Disabled
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -413,6 +432,28 @@ pub fn validate_arithmetic(params: &UniversalGridParams) -> Result<(), String> {
             return Err(format!("{name} must be finite and >= 0 (0 disables it)"));
         }
     }
+    match params.ema_gate_mode {
+        EmaGateMode::Disabled => {}
+        EmaGateMode::Initial => {
+            if !(params.ema_span_0.is_finite() && params.ema_span_0 > 0.0)
+                || !(params.ema_span_1.is_finite() && params.ema_span_1 > 0.0)
+            {
+                return Err("initial EMA gate requires ema_span_0 and ema_span_1 > 0".into());
+            }
+            if !params.initial_ema_dist.is_finite()
+                || !(0.0..=1.0).contains(&params.initial_ema_dist)
+            {
+                return Err("initial_ema_dist must be a fraction in [0, 1] (0.01 = 1%)".into());
+            }
+        }
+        // `all`/`reentry` gate later entries too; a grid's add-on levels are
+        // priced by the grid itself, so only the first-entry gate translates.
+        other => {
+            return Err(format!(
+                "universal_grid supports only disabled/initial ema_gate_mode, got {other:?}"
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -489,7 +530,7 @@ pub fn reject_new_instance(
 /// and levels mean, and mixing two definitions inside one ledger is exactly the
 /// silent drift this fingerprint exists to stop.
 fn params_fingerprint(params: &UniversalGridParams) -> String {
-    let pairs: [(&str, String); 26] = [
+    let mut pairs: Vec<(&str, String)> = vec![
         ("direction_mode", format!("{:?}", params.direction_mode)),
         ("levels_down", fmt_num(params.levels_down)),
         ("levels_up", fmt_num(params.levels_up)),
@@ -517,6 +558,17 @@ fn params_fingerprint(params: &UniversalGridParams) -> String {
         ("carried_tp_price", fmt_num(params.carried_tp_price)),
         ("fee_rate", fmt_num(params.fee_rate)),
     ];
+    // EMA gate fields only count while the gate is on: adding them when
+    // disabled would halt every pre-existing ledger on upgrade for a no-op,
+    // and editing them while disabled is equally inert. Turning the gate on
+    // (or retuning it) under a live ledger changes the fingerprint and halts,
+    // like every other geometry change.
+    if params.ema_gate_mode == EmaGateMode::Initial {
+        pairs.push(("ema_gate_mode", format!("{:?}", params.ema_gate_mode)));
+        pairs.push(("ema_span_0", fmt_num(params.ema_span_0)));
+        pairs.push(("ema_span_1", fmt_num(params.ema_span_1)));
+        pairs.push(("initial_ema_dist", fmt_num(params.initial_ema_dist)));
+    }
     pairs
         .iter()
         .map(|(key, value)| format!("{key}={value}"))
@@ -578,6 +630,7 @@ pub fn step(
     ledger: GridLedger,
     wants_entries: bool,
     wants_closes: bool,
+    ema_bands: EMABands,
     call_side: BookSide,
 ) -> Result<GridUpdate, String> {
     let mut ledger = ledger;
@@ -674,7 +727,7 @@ pub fn step(
     for side in active_sides(params) {
         if ledger.phase == GridPhase::Running && wants_entries {
             entries.extend(plan_entries(
-                params, side, exchange, book, balance, now_ms, &mut ledger,
+                params, side, exchange, book, balance, now_ms, &mut ledger, ema_bands,
             ));
         }
         if ledger.phase == GridPhase::Stopped {
@@ -804,6 +857,7 @@ pub fn run_request(request: &StrategyRequest<'_>, side: StrategySide) -> Option<
         ledger,
         request.wants_entries,
         request.wants_closes,
+        request.state.ema_bands,
         book_side_of(side),
     )
     .ok()
@@ -1496,6 +1550,52 @@ fn retry_list<'a>(ledger: &'a GridLedger, params: &UniversalGridParams, side: Bo
     }
 }
 
+/// First-entry EMA gate, mirroring trailing_martingale's `initial` mode: while
+/// a side has nothing filled yet (no lot, nothing carried, no partly filled
+/// entry intent), fresh entries wait until the reference price reaches the
+/// EMA band edge — long at or below `lower * (1 - dist)`, short at or above
+/// `upper * (1 + dist)`. Once anything has filled on the side the gate lifts
+/// permanently for that deployment cycle (until the side is flat again, when
+/// it applies to the next first entry just like trailing_martingale's).
+/// Already-resting orders are never cancelled by the gate; it only stops new
+/// placements. Missing band data fails closed for fresh placements.
+fn initial_ema_gate_allows(
+    params: &UniversalGridParams,
+    side: BookSide,
+    ledger: &GridLedger,
+    book: &OrderBook,
+    ema_bands: EMABands,
+) -> bool {
+    if params.ema_gate_mode != EmaGateMode::Initial {
+        return true;
+    }
+    let is_initial = !ledger
+        .lots
+        .iter()
+        .any(|lot| lot.book_side == side && lot.qty > QTY_EPS)
+        && !(ledger.carried_side == side && ledger.carried_qty > QTY_EPS)
+        && !ledger.intents.iter().any(|intent| {
+            intent.kind == IntentKind::Entry
+                && intent.book_side == side
+                && intent.filled_qty > QTY_EPS
+        });
+    if !is_initial {
+        return true;
+    }
+    let Some(reference) = reference_price(book) else {
+        return false;
+    };
+    if is_long(side) {
+        ema_bands.lower.is_finite()
+            && ema_bands.lower > 0.0
+            && reference <= ema_bands.lower * (1.0 - params.initial_ema_dist)
+    } else {
+        ema_bands.upper.is_finite()
+            && ema_bands.upper > 0.0
+            && reference >= ema_bands.upper * (1.0 + params.initial_ema_dist)
+    }
+}
+
 fn plan_entries(
     params: &UniversalGridParams,
     side: BookSide,
@@ -1504,6 +1604,7 @@ fn plan_entries(
     balance: f64,
     now_ms: u64,
     ledger: &mut GridLedger,
+    ema_bands: EMABands,
 ) -> Vec<Order> {
     if ledger.phase != GridPhase::Running {
         return Vec::new();
@@ -1520,6 +1621,7 @@ fn plan_entries(
     let cooldown_ms = (params.cooldown_seconds * 1000.0) as u64;
     let burst = gate_burst(ledger, params, side) || cooldown_ms == 0;
     let gate_open = burst || now_ms.saturating_sub(gate_last_entry(ledger, params, side)) >= cooldown_ms;
+    let fresh_allowed = initial_ema_gate_allows(params, side, ledger, book, ema_bands);
     let ask = book.ask;
     let bid = book.bid;
 
@@ -1582,6 +1684,9 @@ fn plan_entries(
             if !gate_open && !activated {
                 break;
             }
+            if !fresh_allowed {
+                break;
+            }
             if !fits_cap(params, side, ledger, &live, &fresh, qty, price, balance, exchange) {
                 break;
             }
@@ -1597,7 +1702,7 @@ fn plan_entries(
             continue;
         } else if let Some(far_pos) = farthest_live(ledger, &live) {
             let far_level = ledger.intents[live[far_pos]].level;
-            if level >= far_level || (!gate_open && !activated) {
+            if level >= far_level || (!gate_open && !activated) || !fresh_allowed {
                 continue;
             }
             let dropped = live.remove(far_pos);
@@ -2147,6 +2252,10 @@ mod tests {
             carried_mode: CarriedMode::None,
             carried_tp_price: 0.0,
             fee_rate: 0.0,
+            ema_gate_mode: EmaGateMode::Disabled,
+            ema_span_0: 0.0,
+            ema_span_1: 0.0,
+            initial_ema_dist: 0.0,
         }
     }
 
@@ -2206,6 +2315,7 @@ mod tests {
             ledger,
             wants_entries,
             true,
+            EMABands::default(),
             BookSide::Long,
         )
         .expect("step")
@@ -2238,6 +2348,7 @@ mod tests {
             ledger,
             wants_entries,
             true,
+            EMABands::default(),
             call_side,
         )
         .expect("step")
@@ -2651,6 +2762,7 @@ mod tests {
             GridLedger::default(),
             true,
             true,
+            EMABands::default(),
             BookSide::Long,
         );
         assert!(err.is_err());
@@ -2675,6 +2787,7 @@ mod tests {
             GridLedger::default(),
             true,
             true,
+            EMABands::default(),
             BookSide::Short,
         );
         assert!(
@@ -3023,6 +3136,7 @@ mod tests {
             GridLedger::default(),
             true,
             true,
+            EMABands::default(),
             BookSide::Long,
         )
         .expect("step");
@@ -3755,6 +3869,7 @@ mod tests {
             ledger,
             true,
             false,
+            EMABands::default(),
             BookSide::Long,
         )
         .expect("step");
@@ -3764,5 +3879,181 @@ mod tests {
             update.closes
         );
         assert_eq!(update.ledger.phase, GridPhase::Halted);
+    }
+
+    fn ema_gated_long_params() -> UniversalGridParams {
+        let mut params = long_params();
+        params.ema_gate_mode = EmaGateMode::Initial;
+        params.ema_span_0 = 60.0;
+        params.ema_span_1 = 600.0;
+        params.initial_ema_dist = 0.01;
+        params
+    }
+
+    #[test]
+    fn ema_gate_blocks_initial_long_entries_until_price_reaches_band() {
+        // Price (100.1) is far above the band edge (90 * 0.99 = 89.1): like
+        // trailing_martingale's initial gate, the first entry waits for the
+        // drop into the EMA band instead of deploying the grid mid-air.
+        let params = ema_gated_long_params();
+        let bands = EMABands { lower: 90.0, upper: 110.0 };
+        let update = step(
+            &params,
+            &exchange(),
+            &book(100.0, 100.2),
+            10_000.0,
+            0.0,
+            0.0,
+            0,
+            &[],
+            &[],
+            GridLedger::default(),
+            true,
+            true,
+            bands,
+            BookSide::Long,
+        )
+        .expect("step");
+        assert!(update.entries.is_empty(), "initial entries must wait for the band");
+        assert!(update.ledger.intents.is_empty());
+    }
+
+    #[test]
+    fn ema_gate_allows_initial_long_entries_inside_band() {
+        let params = ema_gated_long_params();
+        // Band edge 102 * 0.99 = 100.98 >= reference 100.1: inside the band.
+        let bands = EMABands { lower: 102.0, upper: 110.0 };
+        let update = step(
+            &params,
+            &exchange(),
+            &book(100.0, 100.2),
+            10_000.0,
+            0.0,
+            0.0,
+            0,
+            &[],
+            &[],
+            GridLedger::default(),
+            true,
+            true,
+            bands,
+            BookSide::Long,
+        )
+        .expect("step");
+        assert!(
+            update.entries.iter().any(|order| (order.price - 99.0).abs() < 1e-9),
+            "inside the band the nearest level must be placed, got {:?}",
+            update.entries
+        );
+    }
+
+    #[test]
+    fn ema_gate_lifts_once_a_lot_exists() {
+        // Only the first entry is gated. Once a lot exists, add-on levels
+        // deploy at grid prices regardless of where price sits vs the band.
+        let params = ema_gated_long_params();
+        let mut ledger = GridLedger::default();
+        ledger.anchor = 100.0;
+        ledger.spacing = 1.0;
+        ledger.generation = 1;
+        ledger.started_ms = 0;
+        ledger.equity_snapshot = 10_000.0;
+        ledger.lots = vec![GridLot {
+            id: 1,
+            qty: 1.0,
+            entry_price: 99.0,
+            tp_price: 100.0,
+            generation: 1,
+            level: 1,
+            book_side: BookSide::Long,
+        }];
+        let bands = EMABands { lower: 90.0, upper: 110.0 };
+        let update = step(
+            &params,
+            &exchange(),
+            &book(100.0, 100.2),
+            10_000.0,
+            1.0,
+            0.0,
+            20_000,
+            &[],
+            &[],
+            ledger,
+            true,
+            true,
+            bands,
+            BookSide::Long,
+        )
+        .expect("step");
+        assert!(
+            update.entries.iter().any(|order| (order.price - 98.0).abs() < 1e-9),
+            "add-on levels must deploy once a lot exists, got {:?}",
+            update.entries
+        );
+    }
+
+    #[test]
+    fn ema_gate_short_mirror() {
+        let mut params = ema_gated_long_params();
+        params.direction_mode = DirectionMode::Short;
+        params.levels_down = 0.0;
+        params.levels_up = 10.0;
+        let blocked = step(
+            &params,
+            &exchange(),
+            &book(100.0, 100.2),
+            10_000.0,
+            0.0,
+            0.0,
+            0,
+            &[],
+            &[],
+            GridLedger::default(),
+            true,
+            true,
+            EMABands { lower: 90.0, upper: 110.0 },
+            BookSide::Short,
+        )
+        .expect("step");
+        assert!(blocked.entries.is_empty(), "short initial entries wait above the band edge");
+        let allowed = step(
+            &params,
+            &exchange(),
+            &book(100.0, 100.2),
+            10_000.0,
+            0.0,
+            0.0,
+            0,
+            &[],
+            &[],
+            GridLedger::default(),
+            true,
+            true,
+            EMABands { lower: 90.0, upper: 95.0 },
+            BookSide::Short,
+        )
+        .expect("step");
+        assert!(
+            allowed
+                .entries
+                .iter()
+                .any(|order| (order.price - 101.0).abs() < 1e-9),
+            "inside the band the nearest short level must be placed, got {:?}",
+            allowed.entries
+        );
+    }
+
+    #[test]
+    fn ema_gate_validation_rejects_bad_spans_modes_and_dist() {
+        let mut params = ema_gated_long_params();
+        assert!(validate_arithmetic(&params).is_ok());
+        params.ema_span_0 = 0.0;
+        assert!(validate_arithmetic(&params).is_err());
+        let mut params = ema_gated_long_params();
+        params.ema_gate_mode = EmaGateMode::All;
+        assert!(validate_arithmetic(&params).is_err());
+        let mut params = ema_gated_long_params();
+        params.initial_ema_dist = 5.0;
+        assert!(validate_arithmetic(&params).is_err());
     }
 }

@@ -280,7 +280,13 @@ pub fn strategy_ema_spans(params: &StrategyParams) -> (f64, f64) {
         StrategyParams::TrailingMartingale(params) => (params.entry.ema_span_0, params.entry.ema_span_1),
         StrategyParams::EmaAnchor(params) => (params.ema_span_0, params.ema_span_1),
         StrategyParams::TrailingGridV7(params) => (params.ema_span_0, params.ema_span_1),
-        StrategyParams::UniversalGrid(_) => (1.0, 1.0),
+        StrategyParams::UniversalGrid(params) => {
+            if params.ema_gate_mode.gates_initial() {
+                (params.ema_span_0, params.ema_span_1)
+            } else {
+                (1.0, 1.0)
+            }
+        }
     }
 }
 
@@ -307,7 +313,13 @@ pub fn strategy_initial_entry_offset(params: &StrategyParams) -> f64 {
         StrategyParams::TrailingMartingale(params) => params.entry.initial_ema_dist,
         StrategyParams::EmaAnchor(params) => params.offset,
         StrategyParams::TrailingGridV7(params) => params.entry.initial_ema_dist,
-        StrategyParams::UniversalGrid(_) => 0.0,
+        StrategyParams::UniversalGrid(params) => {
+            if params.ema_gate_mode.gates_initial() {
+                params.initial_ema_dist
+            } else {
+                0.0
+            }
+        }
     }
 }
 

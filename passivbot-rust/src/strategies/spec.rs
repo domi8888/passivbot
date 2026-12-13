@@ -641,6 +641,7 @@ const UNIVERSAL_GRID_FIXED: &[(&str, &str, &[&str])] = &[
     ("move_mode", "fixed", &["fixed", "follow", "reset"]),
     ("stop_type", "none", &["none", "grids_from_anchor", "pct_from_anchor", "absolute_price"]),
     ("carried_mode", "none", &["none", "ignore", "single_tp"]),
+    ("ema_gate_mode", "disabled", &["disabled", "initial"]),
 ];
 
 // Bounds are [low, high, step], the same format as every other strategy
@@ -677,6 +678,9 @@ const UNIVERSAL_GRID_PARAM_SEEDS: &[NestedParamSeed] = &[
     NestedParamSeed { name: "timeout_seconds", path: &["timeout_seconds"], long_default: 0.0, short_default: 0.0, long_bounds: &[0.0, 0.0, 3600.0], short_bounds: &[0.0, 0.0, 3600.0] },
     NestedParamSeed { name: "carried_tp_price", path: &["carried_tp_price"], long_default: 0.0, short_default: 0.0, long_bounds: &[0.0, 0.0, 1.0], short_bounds: &[0.0, 0.0, 1.0] },
     NestedParamSeed { name: "fee_rate", path: &["fee_rate"], long_default: 0.0, short_default: 0.0, long_bounds: &[0.0, 0.0, 0.0001], short_bounds: &[0.0, 0.0, 0.0001] },
+    NestedParamSeed { name: "ema_span_0", path: &["ema_span_0"], long_default: 60.0, short_default: 60.0, long_bounds: &[1.0, 2880.0, 1.0], short_bounds: &[1.0, 2880.0, 1.0] },
+    NestedParamSeed { name: "ema_span_1", path: &["ema_span_1"], long_default: 600.0, short_default: 600.0, long_bounds: &[1.0, 2880.0, 1.0], short_bounds: &[1.0, 2880.0, 1.0] },
+    NestedParamSeed { name: "initial_ema_dist", path: &["initial_ema_dist"], long_default: 0.0, short_default: 0.0, long_bounds: &[0.0, 0.1, 0.001], short_bounds: &[0.0, 0.1, 0.001] },
 ];
 
 pub fn ema_anchor_spec() -> StrategySpec {

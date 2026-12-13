@@ -40,6 +40,22 @@ must be `false` for this kind or `prep_backtest_args` raises. The strategy sizes
 itself, so the "initial qty pct" projection that filter relies on does not exist and the gate
 would otherwise decide on a made-up fraction.
 
+## EMA initial gate (optional)
+
+`ema_gate_mode: "initial"` mirrors trailing_martingale's initial EMA gate: while a
+side has nothing filled yet (no lot, nothing carried, no partly filled entry), fresh
+entries are only placed once the reference price has reached the EMA band edge —
+long at or below `ema_bands.lower * (1 - initial_ema_dist)`, short at or above
+`ema_bands.upper * (1 + initial_ema_dist)`, where the bands are the min/max of
+`ema_span_0`, `ema_span_1` and their geometric mean span. Once anything has filled
+on the side the gate lifts for that deployment; if the side goes flat again it
+applies to the next first entry. Already-resting orders are never cancelled by the
+gate — it only stops new placements.
+
+Requires `ema_span_0`/`ema_span_1` > 0 and `initial_ema_dist` in `[0, 1]` (a fraction:
+`0.01` = 1%). Warmup probes both spans while the gate is on. Only `disabled` and
+`initial` are supported for this kind; `all`/`reentry` are rejected.
+
 ## Changing parameters under a live ledger
 
 The ledger stores a fingerprint of the parameters that define the grid. Editing any of them
@@ -53,6 +69,7 @@ names the fields) instead of half-applying the new config:
 | `levels_down`, `levels_up`, `qty_rule`, `qty_value`, `qty_multiplier`, `tp_grids`, `max_active_tp`, `max_active_entries` | Halt. These take effect immediately, which would mix two grid definitions inside one position. |
 | `move_mode`, `move_trigger_grids`, stop / take-profit triggers, `carried_*`, `fee_rate` | Halt. |
 | `cooldown_seconds`, `tp_cooldown_seconds`, `reject_backoff_seconds` | **Safe to edit in place.** They only throttle placement. |
+| `ema_gate_mode`, `ema_span_0`, `ema_span_1`, `initial_ema_dist` | Halt **only while the gate is on** (either before or after the edit). While disabled these fields are inert and not fingerprinted, so toggling values under a disabled gate does nothing. |
 
 Recovery is the same as any other halt: reconcile the position, stop the instance, start a
 new one (carried positions go through `carried_mode`). Do not edit the state file.
