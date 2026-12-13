@@ -444,6 +444,11 @@ def get_template_config():
                 "startup_phase_budgets": {},
                 "strategy_kind": "trailing_martingale",
                 "time_in_force": "good_till_cancelled",
+                # universal_grid ledger path. Must stay in the template even when a
+                # non-UG strategy leaves it empty: prepare_config() prunes live keys
+                # against this template, so an unlisted key is silently dropped and
+                # validate_startup() then rejects every UG live start.
+                "universal_grid_state_path": "",
                 "user": "bybit_01",
                 "warmup_concurrency": 0,
                 "warmup_jitter_seconds": 30,
