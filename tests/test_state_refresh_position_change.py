@@ -347,3 +347,132 @@ def test_settle_window_blocks_fetch_ready_but_forced_stays_armed():
     # Still forced: releasing the settle gate does not book any fill by
     # itself; only the fetch the forced plan schedules does.
     assert staged_fills_refresh_forced(bot) is True
+
+
+def test_forced_same_epoch_fills_stamped_before_position_change():
+    """Same-epoch ordering: fills fetched first, positions change landed
+    later in the same cohort. fills_epoch == changed_epoch, so a plain `>`
+    comparison misses it; changed_ms vs fills.updated_ms still forces."""
+    ledger, now_ms = _ledger_with_fresh_fills((("BTC", "long", 0.013, 47533.9),))
+    # Still epoch 1: fills were stamped at now_ms; the position change lands
+    # 500ms later within the same epoch (concurrent capture order).
+    ledger.stamp("positions", (("BTC", "long", 0.0, 0.0),), now_ms=now_ms + 500)
+    bot = _Bot(ledger)
+    assert staged_fills_refresh_forced(bot) is True
+    # Once fills catch up after the change, the force releases.
+    ledger.stamp("fills", (("fill-1", "fill-2"),), now_ms=now_ms + 600)
+    assert staged_fills_refresh_forced(bot) is False
+
+
+def test_finalize_requests_fills_confirmation_when_positions_move(monkeypatch):
+    """Drive the real `_finalize_authoritative_refresh_consistency` instead of
+    hand-seeding pending: positions changed this epoch while fills were not
+    refreshed (or refreshed but unchanged) must escalate to a full
+    confirmation request; fills changed in-cohort must not."""
+    from passivbot import Passivbot
+
+    def make_bot():
+        bot = Passivbot.__new__(Passivbot)
+        ledger = FreshnessLedger(now_ms=1000)
+        bot._ensure_freshness_ledger = lambda: ledger
+        bot._local_order_open_orders_confirmed = lambda: True
+        requested = []
+        bot._request_authoritative_confirmation = (
+            lambda surfaces, **kwargs: requested.append(set(surfaces))
+        )
+        return bot, ledger, requested
+
+    # Positions moved, fills not in the refreshed cohort -> request all.
+    bot, ledger, requested = make_bot()
+    ledger.begin_epoch(now_ms=1000)
+    ledger.stamp("positions", (("BTC", "long", 0.013, 1.0),), now_ms=1000)
+    ledger.stamp("fills", (("entry",),), now_ms=1000)
+    ledger.begin_epoch(now_ms=2000)
+    ledger.stamp("positions", (("BTC", "long", 0.0, 0.0),), now_ms=2000)
+    Passivbot._finalize_authoritative_refresh_consistency(
+        bot, {"balance", "positions", "open_orders"}
+    )
+    assert requested == [{"balance", "positions", "open_orders", "fills"}]
+
+    # Fills refreshed but signature unchanged (partial booking): the fill
+    # that flattened the position is still missing -> request again.
+    bot, ledger, requested = make_bot()
+    ledger.begin_epoch(now_ms=1000)
+    ledger.stamp("positions", (("BTC", "long", 0.013, 1.0),), now_ms=1000)
+    ledger.stamp("fills", (("entry",),), now_ms=1000)
+    ledger.begin_epoch(now_ms=2000)
+    ledger.stamp("positions", (("BTC", "long", 0.0, 0.0),), now_ms=2000)
+    ledger.stamp("fills", (("entry",),), now_ms=2100)
+    Passivbot._finalize_authoritative_refresh_consistency(
+        bot, {"balance", "positions", "open_orders", "fills"}
+    )
+    assert requested == [{"balance", "positions", "open_orders", "fills"}]
+
+    # Fills changed in the same cohort as positions: cohort is sufficient.
+    bot, ledger, requested = make_bot()
+    ledger.begin_epoch(now_ms=1000)
+    ledger.stamp("positions", (("BTC", "long", 0.013, 1.0),), now_ms=1000)
+    ledger.stamp("fills", (("entry",),), now_ms=1000)
+    ledger.begin_epoch(now_ms=2000)
+    ledger.stamp("positions", (("BTC", "long", 0.0, 0.0),), now_ms=2000)
+    ledger.stamp("fills", (("entry", "tp"),), now_ms=2100)
+    Passivbot._finalize_authoritative_refresh_consistency(
+        bot, {"balance", "positions", "open_orders", "fills"}
+    )
+    assert requested == []
+
+
+def test_fills_failure_in_blocking_plan_sets_reason_and_logs_error_for_ug(caplog):
+    """P0 regression: with every PnL consumer off, a failing blocking fills
+    fetch must still name the block reason and surface an ERROR, not freeze
+    silently behind a throttled INFO defer."""
+    import asyncio
+    import logging
+
+    class _FailsBot:
+        def __init__(self, strategy_kind):
+            self.config = {"live": {"strategy_kind": strategy_kind}}
+            self._last_authoritative_block_reason = "unset"
+            self._last_fill_refresh_block_reason = None
+            self._authoritative_refresh_plan_surfaces = set()
+
+        def _authoritative_staged_refresh_plan(self):
+            return {"fills"}
+
+        async def _fetch_authoritative_state_staged_snapshot(self, plan):
+            return {"pnls_ok": False, "pending_pnl_count": 0, "degraded_pnl_count": 0}
+
+        def _live_risk_uses_authoritative_pnl(self):
+            return False
+
+        def _staged_planner_required_surfaces(self, *, include_market_snapshot=True):
+            from live.planning_gates import staged_planner_required_surfaces
+
+            return staged_planner_required_surfaces(
+                self, include_market_snapshot=include_market_snapshot
+            )
+
+        def get_exchange_time(self):
+            return 1_700_000_000_000
+
+        def _required_fill_history_start_ms(self, now_ms, *, pnl_start_ms):
+            return False, None
+
+    bot = _FailsBot("universal_grid")
+    # staged_planner_required_surfaces reads bot.config["live"] lookback.
+    bot.config["live"]["pnls_max_lookback_days"] = 7.0
+    with caplog.at_level(logging.ERROR):
+        ok = asyncio.run(state_refresh.refresh_authoritative_state_staged(bot))
+    assert ok is False
+    assert bot._last_authoritative_block_reason == "fills_unavailable"
+    assert "[fills] blocking fills refresh failed" in caplog.text
+
+    # A bot that does not consume fills keeps the old quiet behaviour.
+    tm = _FailsBot("trailing_martingale")
+    tm.config["live"]["pnls_max_lookback_days"] = 7.0
+    caplog.clear()
+    with caplog.at_level(logging.ERROR):
+        ok = asyncio.run(state_refresh.refresh_authoritative_state_staged(tm))
+    assert ok is False
+    assert tm._last_authoritative_block_reason is None
+    assert "[fills] blocking fills refresh failed" not in caplog.text

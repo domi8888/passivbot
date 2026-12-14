@@ -16,6 +16,10 @@ class SurfaceState:
     signature: Any = None
     changed_epoch: int = -1
     revision: int = 0
+    # Wall time of the last signature change. `updated_ms` refreshes on every
+    # stamp (even unchanged), so it cannot order a change against another
+    # surface stamped in the same epoch; `changed_ms` can.
+    changed_ms: int = 0
 
 
 class FreshnessLedger:
@@ -50,6 +54,7 @@ class FreshnessLedger:
         state.epoch = int(self.epoch if epoch is None else epoch)
         if changed:
             state.changed_epoch = state.epoch
+            state.changed_ms = int(now_ms)
         return changed
 
     def surface_epoch(self, surface: str) -> int:

@@ -1117,12 +1117,14 @@ mod tests {
             dict.set_item("ema_span_0", 60.0f64).unwrap();
             dict.set_item("ema_span_1", 600.0f64).unwrap();
             dict.set_item("initial_ema_dist", 0.01f64).unwrap();
+            dict.set_item("snapshot_grace_ms", 60_000.0f64).unwrap();
             let value = universal_grid_strategy_params_from_dict(dict.as_gil_ref())
                 .expect("ema gate keys must be accepted");
             assert_eq!(value["ema_gate_mode"], "initial");
             assert_eq!(value["ema_span_0"], 60.0);
             assert_eq!(value["ema_span_1"], 600.0);
             assert_eq!(value["initial_ema_dist"], 0.01);
+            assert_eq!(value["snapshot_grace_ms"], 60_000);
 
             // Dicts written before the gate existed still convert, with the
             // gate defaulting to disabled.
@@ -1131,6 +1133,10 @@ mod tests {
                 .expect("legacy dict without ema keys must still convert");
             assert_eq!(value["ema_gate_mode"], "disabled");
             assert_eq!(value["ema_span_0"], 0.0);
+            assert_eq!(
+                value["snapshot_grace_ms"], 0,
+                "absent grace converts to 0, which the kernel reads as its default"
+            );
         });
     }
 }
@@ -2116,6 +2122,7 @@ fn universal_grid_strategy_params_from_dict(dict: &PyDict) -> PyResult<Value> {
             "ema_span_0",
             "ema_span_1",
             "initial_ema_dist",
+            "snapshot_grace_ms",
         ],
     )?;
     Ok(serde_json::json!({
@@ -2152,6 +2159,9 @@ fn universal_grid_strategy_params_from_dict(dict: &PyDict) -> PyResult<Value> {
         "ema_span_0": extract_optional_f64(dict, "ema_span_0")?,
         "ema_span_1": extract_optional_f64(dict, "ema_span_1")?,
         "initial_ema_dist": extract_optional_f64(dict, "initial_ema_dist")?,
+        // Host-runtime grace passthrough: absent means 0, which the kernel
+        // treats as its 10s default, so backtest dicts are unaffected.
+        "snapshot_grace_ms": extract_optional_f64(dict, "snapshot_grace_ms")? as u64,
     }))
 }
 

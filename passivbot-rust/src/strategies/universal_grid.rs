@@ -22,20 +22,36 @@ fn snapshot_grace_ms(params: &UniversalGridParams) -> u64 {
     }
 }
 
+/// Grace for one intent kind. Only entry intents get the wide live window:
+/// they are placed in bursts the serialized host admits one per wave. A
+/// take-profit is placed singly, after its entry fill is already booked, so
+/// it reaches the snapshot within a cycle or two; widening TP grace would
+/// leave a lot without a resting take-profit for the whole window when the
+/// venue rejects the TP.
+fn intent_grace_ms(params: &UniversalGridParams, kind: IntentKind) -> u64 {
+    match kind {
+        IntentKind::Entry => snapshot_grace_ms(params),
+        IntentKind::Tp => DEFAULT_SNAPSHOT_GRACE_MS,
+    }
+}
+
 fn default_snapshot_grace_ms() -> u64 {
     DEFAULT_SNAPSHOT_GRACE_MS
 }
 /// How long a position/ledger disagreement may persist before the ledger is
 /// halted. The host refreshes positions every cycle but settles fills on its
-/// own schedule (`live.position_fill_sync.SETTLE_SECONDS`, 5s), so a
-/// take-profit that fills in between arrives as "flat account, no fill yet,
-/// lot still open". Halting on that first reading parks the ledger in
-/// `Halted`, which has no transition back to `Running` and survives a
-/// restart, so a single well-timed fill would stop the grid for good. This
-/// window is deliberately longer than the host's settle delay: the next cycle
-/// books the fill, the disagreement disappears, and a real mismatch still
-/// halts a few seconds later.
-const MISMATCH_GRACE_MS: u64 = 8_000;
+/// own schedule (`live.position_fill_sync.SETTLE_SECONDS`, 5s, up to
+/// `MAX_WAIT_SECONDS`, 15s, under continuous position changes), so a fill
+/// that lands between refreshes arrives as a disagreement in either
+/// direction: a take-profit booked late reads "flat account, lot still
+/// open"; an entry booked late reads "position the ledger never saw".
+/// Halting on that first reading parks the ledger in `Halted`, which has no
+/// transition back to `Running` and survives a restart, so a single
+/// well-timed fill would stop the grid for good. The window therefore
+/// matches the host's own synchronization bound: within it, the next fills
+/// fetch books the fill and the disagreement disappears; a real mismatch
+/// (manual venue trade, lost fill) still halts once it expires.
+const MISMATCH_GRACE_MS: u64 = 15_000;
 /// Idempotency memory is bounded, but eviction must not reopen the door for
 /// replay: evicting an id advances `seen_floor_ms` past that fill instant, and
 /// anything older than the floor is treated as already applied.
@@ -1311,7 +1327,7 @@ fn finalize_intents(
     let mut tp_strikes = Vec::new();
     ledger.intents.retain(|intent| {
         let full = intent.filled_qty + QTY_EPS >= intent.qty;
-        let aged = now_ms.saturating_sub(intent.placed_ms) >= snapshot_grace_ms(params);
+        let aged = now_ms.saturating_sub(intent.placed_ms) >= intent_grace_ms(params, intent.kind);
         let terminal = full || (!intent.seen && aged);
         if !terminal {
             return true;
@@ -1387,10 +1403,10 @@ fn check_position_consistency(
 ) {
     let tolerance = (qty_step * 0.51).max(1e-8);
     let stopped = matches!(ledger.phase, GridPhase::Stopped);
-    // Set only while a deficit on some leg is inside its grace window; the
-    // window is shared across legs, so a deficit that appears later inherits
-    // the earlier start. That only ever shortens a later leg's wait.
-    let mut deficit_in_grace = false;
+    // Set only while a disagreement on some leg is inside its grace window;
+    // the window is shared across legs, so a disagreement that appears later
+    // inherits the earlier start. That only ever shortens a later leg's wait.
+    let mut mismatch_in_grace = false;
     // Both legs are checked, not just the enabled ones: an opposite-side
     // position that this instance cannot manage must not be silently ignored.
     for side in [BookSide::Long, BookSide::Short] {
@@ -1436,30 +1452,22 @@ fn check_position_consistency(
             if matches!(ledger.phase, GridPhase::Halted) {
                 return;
             }
-            if position >= expected {
-                // The venue holds more than the ledger knows about: real,
-                // unmanaged exposure. A late entry fill could book it away,
-                // but unlike the deficit case the bot would be trading blind
-                // (placing entries and take-profits against lots it cannot
-                // see) for the whole window, so stop at once instead.
-                ledger.phase = GridPhase::Halted;
-                ledger.halt_reason = "position_mismatch".into();
-                return;
-            }
-            // The venue holds less than the ledger expects. A take-profit that
-            // filled before the host's fill cache caught up looks exactly like
-            // this, so hold the verdict for MISMATCH_GRACE_MS and let the next
-            // cycle book the fill. Halting on the first reading would park the
-            // ledger in the terminal Halted state over a fill that was already
-            // on its way.
+            // Either direction is a fill the host has not booked yet: a
+            // take-profit booked late makes the venue hold *less* than the
+            // ledger, an entry booked late makes it hold *more* (two fills
+            // in one refresh cohort, one booked, look exactly like this).
+            // Both wait out MISMATCH_GRACE_MS for the next fills fetch to
+            // book the missing fill; halting on the first reading would park
+            // the ledger in the terminal Halted state over a fill that was
+            // already on its way. A manual venue trade also waits out the
+            // window, then halts the same way.
             if ledger.mismatch_since_ms == 0 {
                 ledger.mismatch_since_ms = now_ms.max(1);
             }
             if now_ms.saturating_sub(ledger.mismatch_since_ms) < MISMATCH_GRACE_MS {
                 // `continue`, not `return`: a grace window on this leg must
-                // not skip the other leg's check, where a surplus position
-                // still halts at once.
-                deficit_in_grace = true;
+                // not skip the other leg's check this cycle.
+                mismatch_in_grace = true;
                 continue;
             }
             ledger.phase = GridPhase::Halted;
@@ -1467,7 +1475,7 @@ fn check_position_consistency(
             return;
         }
     }
-    if !deficit_in_grace {
+    if !mismatch_in_grace {
         ledger.mismatch_since_ms = 0;
     }
 }
@@ -1734,7 +1742,7 @@ fn plan_entries(
                     intent.seen
                 } else {
                     intent.seen
-                        || now_ms.saturating_sub(intent.placed_ms) < snapshot_grace_ms(params)
+                        || now_ms.saturating_sub(intent.placed_ms) < intent_grace_ms(params, IntentKind::Entry)
                 }
         })
         .map(|(index, _)| index)
@@ -1977,7 +1985,7 @@ fn plan_takes(
             intent.kind == IntentKind::Tp
                 && intent.book_side == side
                 && intent.lot_id == lot_id
-                && (intent.seen || now_ms.saturating_sub(intent.placed_ms) < snapshot_grace_ms(params))
+                && (intent.seen || now_ms.saturating_sub(intent.placed_ms) < DEFAULT_SNAPSHOT_GRACE_MS)
                 && !intent.cancel_requested
         });
         if has_existing {
@@ -2096,7 +2104,7 @@ fn plan_takes(
         let resting = ledger.intents.iter().any(|intent| {
             intent.carried
                 && intent.book_side == side
-                && (intent.seen || now_ms.saturating_sub(intent.placed_ms) < snapshot_grace_ms(params))
+                && (intent.seen || now_ms.saturating_sub(intent.placed_ms) < DEFAULT_SNAPSHOT_GRACE_MS)
         });
         if !resting {
             ledger.intents.push(GridIntent {
@@ -2217,7 +2225,7 @@ fn side_has_pending_work(
                     && intent.book_side == side
                     && intent.generation == ledger.generation
                     && !intent.cancel_requested
-                    && (intent.seen || now_ms.saturating_sub(intent.placed_ms) < snapshot_grace_ms(params))
+                    && (intent.seen || now_ms.saturating_sub(intent.placed_ms) < intent_grace_ms(params, IntentKind::Entry))
             })
             .count();
         if live_entries < max_n {
@@ -2251,7 +2259,7 @@ fn side_has_pending_work(
                 && intent.book_side == side
                 && intent.lot_id == lot.id
                 && !intent.cancel_requested
-                && (intent.seen || now_ms.saturating_sub(intent.placed_ms) < snapshot_grace_ms(params))
+                && (intent.seen || now_ms.saturating_sub(intent.placed_ms) < DEFAULT_SNAPSHOT_GRACE_MS)
         })
     })
 }
@@ -2895,9 +2903,9 @@ mod tests {
         // Both legs present nets to zero, so `reject_new_instance` lets startup
         // through. The single-side branch still takes the *gross* enabled-side
         // quantity, and the two-sided consistency check then trips on the other
-        // leg. This pins the accepted behaviour: halt on the first tick, not a
-        // silent ignore. Spec section 10 item 6 only demands a startup rejection
-        // for a net position against the mode.
+        // leg. This pins the accepted behaviour: halt once the mismatch
+        // grace expires, not a silent ignore. Spec section 10 item 6 only
+        // demands a startup rejection for a net position against the mode.
         let mut params = long_params();
         params.carried_mode = CarriedMode::SingleTp;
         params.carried_tp_price = 110.0;
@@ -2914,8 +2922,26 @@ mod tests {
             false,
             BookSide::Long,
         );
-        assert_eq!(update.ledger.phase, GridPhase::Halted);
-        assert_eq!(update.ledger.halt_reason, "position_mismatch");
+        assert_eq!(
+            update.ledger.phase,
+            GridPhase::Running,
+            "the first reading only opens the mismatch grace window"
+        );
+        let settled = drive_side(
+            &params,
+            update.ledger,
+            20_000,
+            100.0,
+            100.2,
+            1.0,
+            1.0,
+            &[],
+            &[],
+            false,
+            BookSide::Long,
+        );
+        assert_eq!(settled.ledger.phase, GridPhase::Halted);
+        assert_eq!(settled.ledger.halt_reason, "position_mismatch");
     }
 
     #[test]
@@ -2930,8 +2956,20 @@ mod tests {
     fn position_mismatch_halts() {
         let params = long_params();
         let update = drive(&params, GridLedger::default(), 0, 100.0, 100.2, 5.0, &[], &[], true);
-        assert_eq!(update.ledger.phase, GridPhase::Halted);
-        assert_eq!(update.ledger.halt_reason, "position_mismatch");
+        assert_eq!(update.ledger.phase, GridPhase::Running);
+        let settled = drive(
+            &params,
+            update.ledger,
+            20_000,
+            100.0,
+            100.2,
+            5.0,
+            &[],
+            &[],
+            true,
+        );
+        assert_eq!(settled.ledger.phase, GridPhase::Halted);
+        assert_eq!(settled.ledger.halt_reason, "position_mismatch");
     }
 
     // --- Regression tests for review P1 findings (added before the fix; these
@@ -2976,7 +3014,7 @@ mod tests {
                 book_side: BookSide::Long,
             },
         ];
-        let update = drive(&params, ledger, 10_000, 99.0, 99.1, 1.0, &[], &[], false);
+        let update = drive(&params, ledger, 20_000, 99.0, 99.1, 1.0, &[], &[], false);
         assert_eq!(update.ledger.phase, GridPhase::Closing);
         assert_eq!(
             update.ledger.halt_reason, "position_mismatch",
@@ -3238,7 +3276,29 @@ mod tests {
             BookSide::Long,
         )
         .expect("step");
-        assert_eq!(update.ledger.phase, GridPhase::Halted);
+        assert_eq!(
+            update.ledger.phase,
+            GridPhase::Running,
+            "the first reading only opens the mismatch grace window"
+        );
+        let settled = step(
+            &params,
+            &exchange(),
+            &book(100.0, 100.2),
+            10_000.0,
+            0.0,
+            1.0,
+            20_000,
+            &[],
+            &[],
+            update.ledger,
+            true,
+            true,
+            EMABands::default(),
+            BookSide::Long,
+        )
+        .expect("step");
+        assert_eq!(settled.ledger.phase, GridPhase::Halted);
     }
 
     #[test]
@@ -3566,7 +3626,7 @@ mod tests {
             GridPhase::Running,
             "the first disagreement only opens the grace window for a late fill"
         );
-        let settled = drive(&params, update.ledger, 39_000, 95.0, 95.2, 0.0, &[], &[], true);
+        let settled = drive(&params, update.ledger, 46_000, 95.0, 95.2, 0.0, &[], &[], true);
         assert_eq!(settled.ledger.phase, GridPhase::Halted);
         assert_eq!(settled.ledger.halt_reason, "position_mismatch");
     }
@@ -3627,21 +3687,40 @@ mod tests {
     }
 
     #[test]
-    fn surplus_position_halts_without_a_grace_window() {
-        // A position the ledger never booked cannot be explained by a late
-        // fill, so it must stop immediately instead of waiting out the window.
+    fn surplus_position_gets_the_same_grace_then_halts() {
+        // A venue position ahead of the ledger is an entry fill booked late
+        // (e.g. two fills in one refresh cohort, one bookable) — the mirror
+        // image of the late take-profit. It waits out the same bounded
+        // window for the next fills fetch, then halts if it persists.
         let params = long_params();
         let update = drive(&params, GridLedger::default(), 0, 100.0, 100.2, 5.0, &[], &[], true);
-        assert_eq!(update.ledger.phase, GridPhase::Halted);
-        assert_eq!(update.ledger.halt_reason, "position_mismatch");
+        assert_eq!(
+            update.ledger.phase,
+            GridPhase::Running,
+            "first surplus reading only opens the grace window"
+        );
+        assert_eq!(update.ledger.mismatch_since_ms, 1);
+        let settled = drive(
+            &params,
+            update.ledger,
+            20_000,
+            100.0,
+            100.2,
+            5.0,
+            &[],
+            &[],
+            true,
+        );
+        assert_eq!(settled.ledger.phase, GridPhase::Halted);
+        assert_eq!(settled.ledger.halt_reason, "position_mismatch");
     }
 
     #[test]
-    fn deficit_grace_on_one_leg_does_not_skip_surplus_halt_on_the_other() {
-        // The long leg is inside its grace window (flat venue, lot still
-        // open) while the short leg suddenly holds a position the ledger
-        // never booked. The surplus must halt in the same cycle, not after
-        // the long leg's window expires.
+    fn mismatch_on_both_legs_shares_one_grace_window() {
+        // Long leg deficit (flat venue, lot still open) and short leg
+        // surplus (position never booked) in the same cycle: both legs are
+        // checked (no early return skips the second), both wait out the
+        // shared window, and the ledger halts when it expires.
         let params = long_params();
         let mut ledger = GridLedger::default();
         ledger.anchor = 100.0;
@@ -3661,8 +3740,23 @@ mod tests {
         let update = drive_side(
             &params, ledger, 20_000, 100.0, 100.2, 0.0, 2.0, &[], &[], true, BookSide::Long,
         );
-        assert_eq!(update.ledger.phase, GridPhase::Halted);
-        assert_eq!(update.ledger.halt_reason, "position_mismatch");
+        assert_eq!(update.ledger.phase, GridPhase::Running);
+        assert_eq!(update.ledger.mismatch_since_ms, 20_000);
+        let settled = drive_side(
+            &params,
+            update.ledger,
+            36_000,
+            100.0,
+            100.2,
+            0.0,
+            2.0,
+            &[],
+            &[],
+            true,
+            BookSide::Long,
+        );
+        assert_eq!(settled.ledger.phase, GridPhase::Halted);
+        assert_eq!(settled.ledger.halt_reason, "position_mismatch");
     }
 
     fn ledger_with_one_long_lot() -> GridLedger {
@@ -3746,7 +3840,7 @@ mod tests {
         let expired = drive(
             &params,
             pending.ledger,
-            28_001,
+            36_001,
             100.0,
             100.2,
             0.0,
@@ -3759,13 +3853,13 @@ mod tests {
         let late = drive(
             &params,
             expired.ledger,
-            29_000,
+            37_000,
             100.0,
             100.2,
             0.0,
             &[GridFill {
                 trade_id: "too-late-tp".into(),
-                timestamp_ms: 29_000,
+                timestamp_ms: 37_000,
                 price: 100.0,
                 qty: 1.0,
                 is_entry: false,
@@ -3811,7 +3905,7 @@ mod tests {
         let expired = drive(
             &params,
             still_waiting.ledger,
-            28_500,
+            36_500,
             100.0,
             100.2,
             0.0,
@@ -3822,7 +3916,7 @@ mod tests {
         assert_eq!(
             expired.ledger.phase,
             GridPhase::Halted,
-            "8.5s after the original detection, restart or not, the window is over"
+            "16.5s after the original detection, restart or not, the window is over"
         );
     }
 
@@ -3961,6 +4055,55 @@ mod tests {
             settled.ledger.intents
         );
         assert!(settled.ledger.retry_not_before.is_empty());
+    }
+
+    #[test]
+    fn tp_intents_expire_on_the_default_grace_not_the_wide_entry_grace() {
+        // The wide live grace exists for entry bursts only. A take-profit is
+        // placed singly after its fill is booked, so it must still expire on
+        // the 10s default: with 60s entry grace configured, a 20s-old unseen
+        // TP intent is treated as rejected (strike recorded) while a
+        // same-age entry intent survives untouched.
+        let params = burst_params(60_000);
+        let mut ledger = ledger_with_one_long_lot();
+        let intent = |kind: IntentKind, level: u32, lot_id: u64, price: f64| GridIntent {
+            kind,
+            level,
+            lot_id,
+            price,
+            qty: 1.0,
+            filled_qty: 0.0,
+            fill_notional: 0.0,
+            placed_ms: 0,
+            generation: 1,
+            spacing: 1.0,
+            cancel_requested: false,
+            seen: false,
+            book_side: BookSide::Long,
+            carried: false,
+        };
+        ledger.intents = vec![
+            intent(IntentKind::Entry, 2, 0, 98.0),
+            intent(IntentKind::Tp, 1, 1, 100.0),
+        ];
+        finalize_intents(&params, &mut ledger, 20_000, exchange().price_step);
+        assert_eq!(
+            ledger.intents.len(),
+            1,
+            "entry intent inside the wide grace must survive, got {:?}",
+            ledger.intents
+        );
+        assert_eq!(ledger.intents[0].kind, IntentKind::Entry);
+        assert_eq!(
+            ledger.tp_reject_strikes,
+            vec![(1, 1)],
+            "the aged-out TP must count as one venue rejection"
+        );
+        assert!(
+            ledger.retry_not_before.is_empty(),
+            "no entry level may be parked, got {:?}",
+            ledger.retry_not_before
+        );
     }
 
     #[test]
@@ -4415,7 +4558,7 @@ mod tests {
             10_000.0,
             0.0,
             0.0,
-            29_000,
+            36_000,
             &[],
             &[],
             update.ledger,

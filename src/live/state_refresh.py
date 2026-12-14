@@ -213,15 +213,41 @@ async def refresh_authoritative_state_staged(bot) -> bool:
         fill_refresh_block_reason = getattr(
             bot, "_last_fill_refresh_block_reason", None
         )
+        # universal_grid is a fill consumer the PnL-risk check does not know
+        # about (the planner gate requires fills for it even with every PnL
+        # consumer off). Without naming the reason here those bots freeze
+        # silently: health stays green, the only trace is a throttled defer.
+        strategy_kind = str(
+            ((getattr(bot, "config", {}) or {}).get("live") or {}).get(
+                "strategy_kind"
+            )
+            or ""
+        ).strip().lower()
         if fill_refresh_block_reason == "fill_history_coverage":
             bot._last_authoritative_block_reason = fill_refresh_block_reason
-        elif bot._live_risk_uses_authoritative_pnl():
+        elif bot._live_risk_uses_authoritative_pnl() or strategy_kind == "universal_grid":
             if bot._last_authoritative_degraded_pnl_count:
                 bot._last_authoritative_block_reason = "degraded_pnl"
             elif bot._last_authoritative_pending_pnl_count:
                 bot._last_authoritative_block_reason = "pending_pnl"
+            elif fill_refresh_block_reason:
+                bot._last_authoritative_block_reason = fill_refresh_block_reason
             else:
                 bot._last_authoritative_block_reason = "fills_unavailable"
+        if bot._last_authoritative_block_reason is not None:
+            now_ms = int(_utc_ms())
+            last_log_ms = int(
+                getattr(bot, "_fills_block_last_log_ms", 0) or 0
+            )
+            if now_ms - last_log_ms >= 60_000:
+                bot._fills_block_last_log_ms = now_ms
+                logging.error(
+                    "[fills] blocking fills refresh failed; planning deferred "
+                    "until fills confirm | reason=%s pending_pnl=%s degraded_pnl=%s",
+                    bot._last_authoritative_block_reason,
+                    bot._last_authoritative_pending_pnl_count,
+                    bot._last_authoritative_degraded_pnl_count,
+                )
         return False
     prepared_balance_snapshot = None
     if "balance" in plan:
@@ -445,7 +471,15 @@ def staged_fills_refresh_forced(bot) -> bool:
         return False
     changed_epoch = int(getattr(positions_state, "changed_epoch", -1))
     fills_epoch = int(getattr(fills_state, "epoch", -1))
-    return changed_epoch > fills_epoch
+    if changed_epoch > fills_epoch:
+        return True
+    # Same epoch, ordered stamps: fills fetched before the position change
+    # landed in the same cohort cannot have booked the causing fill.
+    return (
+        changed_epoch == fills_epoch
+        and int(getattr(positions_state, "changed_ms", 0) or 0)
+        > int(getattr(fills_state, "updated_ms", 0) or 0)
+    )
 
 
 def staged_fills_can_prefetch_routine(bot) -> bool:

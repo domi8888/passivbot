@@ -18020,7 +18020,7 @@ class Passivbot:
             return 10_000
         if not math.isfinite(seconds) or seconds <= 0.0:
             return 10_000
-        return int(round(seconds * 1000.0))
+        return min(int(round(seconds * 1000.0)), 3_600_000)
 
     def _log_universal_grid_halts(self, grid_sides) -> None:
         """Surface a halted grid ledger; it otherwise only exists in the state file."""

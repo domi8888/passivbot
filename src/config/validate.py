@@ -223,6 +223,23 @@ def validate_config(
             "config.live.limit_order_create_max_market_dist_pct must be "
             "finite and >= 0.0 and < 1.0"
         )
+    ug_grace_raw = config["live"].get("universal_grid_snapshot_grace_seconds")
+    if ug_grace_raw is not None:
+        if isinstance(ug_grace_raw, bool):
+            raise TypeError(
+                "config.live.universal_grid_snapshot_grace_seconds must be numeric"
+            )
+        try:
+            ug_grace = float(ug_grace_raw)
+        except (TypeError, ValueError) as exc:
+            raise TypeError(
+                "config.live.universal_grid_snapshot_grace_seconds must be numeric"
+            ) from exc
+        if not math.isfinite(ug_grace) or ug_grace <= 0.0 or ug_grace > 3600.0:
+            raise ValueError(
+                "config.live.universal_grid_snapshot_grace_seconds must be "
+                "finite and in (0.0, 3600.0] seconds"
+            )
     order_match_tolerance_raw = config["live"]["order_match_tolerance_pct"]
     if isinstance(order_match_tolerance_raw, bool):
         raise TypeError("config.live.order_match_tolerance_pct must be numeric")
