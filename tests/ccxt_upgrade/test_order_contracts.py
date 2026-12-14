@@ -119,6 +119,94 @@ async def test_binance_fetch_tickers_skips_dated_futures_before_symbol_conversio
 
 
 @pytest.mark.asyncio
+async def test_binance_fetch_tickers_for_symbols_requests_single_symbol_bookticker():
+    bot = BinanceBot.__new__(BinanceBot)
+    bot.markets_dict = {"BTC/USDC:USDC": {"id": "BTCUSDC", "swap": True}}
+    bot.symbol_ids = {"BTC/USDC:USDC": "BTCUSDC"}
+    bot.symbol_ids_inv = {"BTCUSDC": "BTC/USDC:USDC"}
+    seen_params = []
+
+    class _Api:
+        async def fapipublic_get_ticker_bookticker(self, params=None):
+            seen_params.append(params)
+            return {
+                "symbol": "BTCUSDC",
+                "bidPrice": "47600.5",
+                "askPrice": "47601.5",
+            }
+
+    bot.cca = _Api()
+
+    tickers = await bot.fetch_tickers_for_symbols(["BTC/USDC:USDC"])
+
+    assert seen_params == [{"symbol": "BTCUSDC"}]
+    assert sorted(tickers) == ["BTC/USDC:USDC"]
+    assert tickers["BTC/USDC:USDC"]["bid"] == 47600.5
+    assert tickers["BTC/USDC:USDC"]["ask"] == 47601.5
+    assert tickers["BTC/USDC:USDC"]["last"] in (47600.5, 47601.5)
+
+
+@pytest.mark.asyncio
+async def test_binance_fetch_tickers_for_symbols_bulk_above_two_symbols():
+    bot = BinanceBot.__new__(BinanceBot)
+    bot.markets_dict = {
+        "BTC/USDC:USDC": {"id": "BTCUSDC", "swap": True},
+        "ETH/USDC:USDC": {"id": "ETHUSDC", "swap": True},
+        "SOL/USDC:USDC": {"id": "SOLUSDC", "swap": True},
+    }
+    bot.symbol_ids = {
+        "BTC/USDC:USDC": "BTCUSDC",
+        "ETH/USDC:USDC": "ETHUSDC",
+        "SOL/USDC:USDC": "SOLUSDC",
+    }
+    bot.symbol_ids_inv = {
+        "BTCUSDC": "BTC/USDC:USDC",
+        "ETHUSDC": "ETH/USDC:USDC",
+        "SOLUSDC": "SOL/USDC:USDC",
+    }
+    seen_params = []
+
+    class _Api:
+        async def fapipublic_get_ticker_bookticker(self, params=None):
+            seen_params.append(params)
+            return [
+                {"symbol": "BTCUSDC", "bidPrice": "100", "askPrice": "101"},
+                {"symbol": "ETHUSDC", "bidPrice": "200", "askPrice": "201"},
+                {"symbol": "SOLUSDC", "bidPrice": "300", "askPrice": "301"},
+            ]
+
+    bot.cca = _Api()
+
+    tickers = await bot.fetch_tickers_for_symbols(
+        ["BTC/USDC:USDC", "ETH/USDC:USDC", "SOL/USDC:USDC"]
+    )
+
+    assert seen_params == [None]
+    assert sorted(tickers) == [
+        "BTC/USDC:USDC",
+        "ETH/USDC:USDC",
+        "SOL/USDC:USDC",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_binance_fetch_tickers_for_symbols_propagates_exchange_failure():
+    bot = BinanceBot.__new__(BinanceBot)
+    bot.markets_dict = {"BTC/USDC:USDC": {"id": "BTCUSDC", "swap": True}}
+    bot.symbol_ids = {"BTC/USDC:USDC": "BTCUSDC"}
+    bot.symbol_ids_inv = {"BTCUSDC": "BTC/USDC:USDC"}
+
+    class _Api:
+        async def fapipublic_get_ticker_bookticker(self, params=None):
+            raise RuntimeError("boom")
+
+    bot.cca = _Api()
+
+    with pytest.raises(RuntimeError, match="boom"):
+        await bot.fetch_tickers_for_symbols(["BTC/USDC:USDC"])
+
+
+@pytest.mark.asyncio
 async def test_binance_staged_snapshot_uses_fresh_positions_for_open_order_symbols():
     bot = BinanceBot.__new__(BinanceBot)
     bot.exchange = "binance"

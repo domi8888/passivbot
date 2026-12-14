@@ -6,6 +6,10 @@ since the latest release tag; these features may already be available when insta
 
 ## Unreleased
 
+- Binance live market snapshots can now fetch bookTicker per symbol
+  (`live.market_snapshot_ticker_strategy: "symbols"`): one-symbol requests instead of the
+  full-market bookTicker payload every snapshot TTL. Above two symbols the fetch falls
+  back to the bulk call, which carries the lower request weight.
 - Add an optional EMA initial gate to `universal_grid` (`ema_gate_mode: "initial"`,
   mirroring trailing_martingale): while a side has nothing filled yet, fresh entries wait
   until the reference price reaches the EMA band edge (`ema_span_0`/`ema_span_1` bands,

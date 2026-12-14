@@ -373,11 +373,9 @@ class BinanceBot(CCXTBot):
                 merged[key] = order
         return list(merged.values())
 
-    async def fetch_tickers(self) -> dict:
-        """Binance: Use bookticker endpoint for efficiency."""
-        fetched = await self.cca.fapipublic_get_ticker_bookticker()
+    def _normalize_bookticker_rows(self, rows) -> dict:
         tickers = {}
-        for elm in fetched:
+        for elm in rows:
             raw_symbol = str(elm["symbol"])
             if self._raw_symbol_is_dated_future(raw_symbol):
                 continue
@@ -391,6 +389,37 @@ class BinanceBot(CCXTBot):
                     "last": random.choice([bid, ask]),
                 }
         return tickers
+
+    async def fetch_tickers(self) -> dict:
+        """Binance: Use bookticker endpoint for efficiency."""
+        fetched = await self.cca.fapipublic_get_ticker_bookticker()
+        return self._normalize_bookticker_rows(fetched)
+
+    async def _do_fetch_tickers_for_symbols(self, symbols: list[str]) -> list[dict]:
+        # One request per symbol costs weight 1 each, vs weight 2 for the
+        # omitted-symbol bulk call; above two symbols the bulk call is cheaper.
+        if len(symbols) > 2:
+            return await self.cca.fapipublic_get_ticker_bookticker()
+        rows: list[dict] = []
+        for symbol in symbols:
+            fetched = await self.cca.fapipublic_get_ticker_bookticker(
+                params={"symbol": self.get_symbol_id(symbol)}
+            )
+            if isinstance(fetched, list):
+                rows.extend(fetched)
+            elif isinstance(fetched, dict):
+                rows.append(fetched)
+            else:
+                raise TypeError(
+                    "unexpected binance bookticker response type: "
+                    + type(fetched).__name__
+                )
+        return rows
+
+    def _normalize_tickers(self, fetched) -> dict:
+        if isinstance(fetched, list):
+            return self._normalize_bookticker_rows(fetched)
+        return super()._normalize_tickers(fetched)
 
     async def fetch_pnls(
         self,
