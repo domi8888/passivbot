@@ -236,8 +236,6 @@ async def refresh_authoritative_state_staged(bot) -> bool:
                 bot._last_authoritative_block_reason = "fills_unavailable"
         if bot._last_authoritative_block_reason is not None:
             now_ms = int(_utc_ms())
-            if not int(getattr(bot, "_fills_block_since_ms", 0) or 0):
-                bot._fills_block_since_ms = now_ms
             last_log_ms = int(
                 getattr(bot, "_fills_block_last_log_ms", 0) or 0
             )
@@ -250,24 +248,7 @@ async def refresh_authoritative_state_staged(bot) -> bool:
                     bot._last_authoritative_pending_pnl_count,
                     bot._last_authoritative_degraded_pnl_count,
                 )
-            # A freeze longer than any legitimate settle (host bound is 15s)
-            # must enter the hourly error budget instead of sitting invisible
-            # at errors_1h=0: each escalation minute counts one error, and
-            # the budget reaching its limit restarts the bot through the
-            # normal path. This is the exit a persistent venue/bookkeeping
-            # failure otherwise lacks.
-            blocked_for_ms = now_ms - int(bot._fills_block_since_ms)
-            last_escalation_ms = int(
-                getattr(bot, "_fills_block_escalated_ms", 0) or 0
-            )
-            if (
-                blocked_for_ms >= 60_000
-                and now_ms - last_escalation_ms >= 60_000
-            ):
-                bot._fills_block_escalated_ms = now_ms
-                escalate = getattr(bot, "restart_bot_on_too_many_errors", None)
-                if callable(escalate):
-                    await escalate()
+            await note_fills_refresh_failure(bot, now_ms=now_ms)
         return False
     prepared_balance_snapshot = None
     if "balance" in plan:
@@ -327,7 +308,7 @@ async def refresh_authoritative_state_staged(bot) -> bool:
                 )
         await bot.handle_balance_update(source=balance_source)
     bot._finalize_authoritative_refresh_consistency(plan)
-    bot._fills_block_since_ms = 0
+    note_fills_refresh_success(bot)
     return True
 
 
@@ -451,6 +432,47 @@ def staged_fills_refresh_due(bot) -> bool:
     if last_updated_ms <= 0:
         return True
     return int(_utc_ms()) // 60_000 > last_updated_ms // 60_000
+
+
+FILLS_BLOCK_ESCALATION_MS = 60_000
+
+
+async def note_fills_refresh_failure(bot, *, now_ms: int) -> None:
+    """Escalate a continuous fills-refresh failure into the hourly error budget.
+
+    Both live paths that fetch fills funnel here: the staged cohort and
+    `hsl_live`'s history refresh (the production loop). A failure lasting
+    longer than any legitimate settle (host bound: 15s) counts one error
+    per minute via `restart_bot_on_too_many_errors`, so a persistent venue
+    or bookkeeping failure is visible in `errors_1h` and eventually
+    restarts the bot through the normal path instead of freezing planning
+    silently. Raises propagate like other `restart_bot_on_too_many_errors`
+    call sites when the budget limit itself triggers the restart.
+    """
+    since_ms = int(getattr(bot, "_fills_block_since_ms", 0) or 0)
+    if not since_ms:
+        bot._fills_block_since_ms = int(now_ms)
+        return
+    if int(now_ms) - since_ms < FILLS_BLOCK_ESCALATION_MS:
+        return
+    last_escalation_ms = int(getattr(bot, "_fills_block_escalated_ms", 0) or 0)
+    if int(now_ms) - last_escalation_ms < FILLS_BLOCK_ESCALATION_MS:
+        return
+    bot._fills_block_escalated_ms = int(now_ms)
+    logging.error(
+        "[fills] fills refresh failing continuously for %ss; "
+        "escalating to error budget | reason=%s",
+        (int(now_ms) - since_ms) // 1000,
+        getattr(bot, "_last_authoritative_block_reason", None),
+    )
+    escalate = getattr(bot, "restart_bot_on_too_many_errors", None)
+    if callable(escalate):
+        await escalate()
+
+
+def note_fills_refresh_success(bot) -> None:
+    bot._fills_block_since_ms = 0
+    bot._fills_block_escalated_ms = 0
 
 
 def staged_fills_refresh_forced(bot) -> bool:

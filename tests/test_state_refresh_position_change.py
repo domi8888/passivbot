@@ -522,3 +522,51 @@ def test_fills_freeze_escalates_into_error_budget_after_60s(monkeypatch):
     clock["now"] += 10_000  # throttled: no second escalation yet
     asyncio.run(state_refresh.refresh_authoritative_state_staged(bot))
     assert bot.escalations == 1
+
+
+def test_hsl_history_failure_escalates_in_production_path(monkeypatch):
+    """The live loop never calls the staged refresh; it reaches fills via
+    hsl_live._refresh_history -> update_pnls. The freeze escalation must
+    live there (a staged-only fix is dead code), with success clearing the
+    continuous-failure tracker."""
+    import asyncio
+
+    import utils
+    from live.hsl_live import Owner
+
+    clock = {"now": 1_700_000_000_000}
+    monkeypatch.setattr(utils, "utc_ms", lambda: clock["now"])
+
+    class _ProdBot:
+        def __init__(self):
+            self.ready = False
+            self.escalations = 0
+            self.confirmations = []
+
+        async def update_pnls(self, *, source="direct", **kwargs):
+            return self.ready
+
+        def _request_authoritative_confirmation(self, surfaces):
+            self.confirmations.append(set(surfaces))
+
+        async def restart_bot_on_too_many_errors(self):
+            self.escalations += 1
+
+    bot = _ProdBot()
+    owner = Owner.__new__(Owner)
+    owner.bot = bot
+
+    assert asyncio.run(owner._refresh_history({})) is False
+    assert bot.escalations == 0
+    clock["now"] += 61_000
+    assert asyncio.run(owner._refresh_history({})) is False
+    assert bot.escalations == 1, "production fills failure must enter the error budget"
+
+    # A successful refresh clears the tracker: the next failure starts a
+    # fresh 60s window instead of escalating immediately.
+    bot.ready = True
+    assert asyncio.run(owner._refresh_history({})) is True
+    bot.ready = False
+    clock["now"] += 5_000
+    assert asyncio.run(owner._refresh_history({})) is False
+    assert bot.escalations == 1

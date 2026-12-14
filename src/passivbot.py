@@ -6181,45 +6181,6 @@ class Passivbot:
         delay = base_seconds * (2**retry_index)
         return float(min(max_seconds, delay))
 
-    def _maybe_log_authoritative_fill_block(
-        self, *, retry_delay_seconds: float
-    ) -> None:
-        pending_count = int(
-            getattr(self, "_last_authoritative_pending_pnl_count", 0) or 0
-        )
-        degraded_count = int(
-            getattr(self, "_last_authoritative_degraded_pnl_count", 0) or 0
-        )
-        now = utc_ms()
-        last_log = int(getattr(self, "_authoritative_fill_block_log_ms", 0) or 0)
-        if now - last_log < 60_000:
-            return
-        self._authoritative_fill_block_log_ms = now
-        reason = getattr(self, "_last_authoritative_block_reason", None)
-        if reason == "fill_history_coverage":
-            logging.info(
-                "[fills] authoritative refresh waiting for fill-history coverage | "
-                "action=retry_without_restart retry_in=%.1fs",
-                float(retry_delay_seconds),
-            )
-        elif reason in ("fills_unavailable", "degraded_pnl", "pending_pnl"):
-            logging.info(
-                "[fills] authoritative refresh blocked on fills fetch | "
-                "reason=%s pending_pnl=%d degraded_pnl=%d "
-                "action=retry_without_restart retry_in=%.1fs",
-                reason,
-                pending_count,
-                degraded_count,
-                float(retry_delay_seconds),
-            )
-        else:
-            logging.info(
-                "[fills] authoritative refresh waiting for realized PnL enrichment | "
-                "pending_pnl=%d degraded_pnl=%d action=retry_without_restart retry_in=%.1fs",
-                pending_count,
-                degraded_count,
-                float(retry_delay_seconds),
-            )
 
     def _install_asyncio_runtime_exception_handler(self) -> None:
         """Install a narrow asyncio callback exception classifier for noisy WS libraries."""

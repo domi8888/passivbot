@@ -564,6 +564,18 @@ class Owner:
             # for ordinary fill consumers. The canonical successful refresh owns
             # renewal; account-only and protective actions do not require fills.
             self.bot._request_authoritative_confirmation({"fills"})
+            # Production-path freeze exit: a fills failure continuous for
+            # longer than any legitimate settle escalates into the hourly
+            # error budget (visible in errors_1h, eventual bot restart)
+            # instead of deferring planning silently forever.
+            from live.state_refresh import note_fills_refresh_failure
+            from utils import utc_ms
+
+            await note_fills_refresh_failure(self.bot, now_ms=int(utc_ms()))
+        else:
+            from live.state_refresh import note_fills_refresh_success
+
+            note_fills_refresh_success(self.bot)
         return ready
 
     def schedule_sources(self):
