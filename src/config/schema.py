@@ -449,6 +449,15 @@ def get_template_config():
                 # against this template, so an unlisted key is silently dropped and
                 # validate_startup() then rejects every UG live start.
                 "universal_grid_state_path": "",
+                # How long the universal_grid kernel waits for a freshly
+                # placed intent to appear in the open-orders snapshot before
+                # treating it as never accepted. Live submission is serialized
+                # and admits one create per wave (~2.5s), so a fresh ledger's
+                # entry burst needs more than the kernel's 10s default; that
+                # window deletes the unplaced intents and parks their levels
+                # behind the strategy cooldown. Host-runtime knob only: it is
+                # not a strategy parameter and backtests do not read it.
+                "universal_grid_snapshot_grace_seconds": 10.0,
                 "user": "bybit_01",
                 "warmup_concurrency": 0,
                 "warmup_jitter_seconds": 30,

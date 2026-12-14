@@ -18006,6 +18006,22 @@ class Passivbot:
             log_ranges_long,
         )
 
+    def _universal_grid_snapshot_grace_ms(self) -> int:
+        """Kernel unseen-intent grace for live, from `live.universal_grid_snapshot_grace_seconds`.
+
+        Falls back to the kernel default (10s) for missing/invalid values:
+        this knob tunes submission pacing tolerance, and a bad config value
+        must not shrink the window to zero (which would delete every intent
+        on the cycle after placement).
+        """
+        try:
+            seconds = float(self.live_value("universal_grid_snapshot_grace_seconds"))
+        except Exception:
+            return 10_000
+        if not math.isfinite(seconds) or seconds <= 0.0:
+            return 10_000
+        return int(round(seconds * 1000.0))
+
     def _log_universal_grid_halts(self, grid_sides) -> None:
         """Surface a halted grid ledger; it otherwise only exists in the state file."""
         seen = getattr(self, "_universal_grid_halt_seen", None)
@@ -18324,6 +18340,13 @@ class Passivbot:
                     ),
                 }
                 if grid_state is not None:
+                    # Host-runtime knob, not a strategy parameter: widen the
+                    # kernel's unseen-intent grace for live submission pace
+                    # (serialized writes, one admitted create per wave).
+                    # Backtest params never carry this key and keep 10s.
+                    payload["strategy_params"]["snapshot_grace_ms"] = (
+                        self._universal_grid_snapshot_grace_ms()
+                    )
                     ledger = ledger_for(
                         grid_state, symbol, pside, neutral=grid_neutral
                     )

@@ -33,7 +33,19 @@ def staged_planner_required_surfaces(
         bot.config["live"]["pnls_max_lookback_days"]
     ).event_history_start_ms(now)
     required, _ = bot._required_fill_history_start_ms(now, pnl_start_ms=start)
-    if not required:
+    # universal_grid books every fill since ledger start against its lots and
+    # halts (terminally, across restarts) when positions disagree with lots
+    # plus booked fills. It is therefore a fill consumer even when every
+    # PnL/cooldown consumer is off, which is exactly the configuration that
+    # lets `_required_fill_history_start_ms` return False. Keep "fills" as a
+    # required planner surface for it: `_finalize_authoritative_refresh_consistency`
+    # then demands a post-position-change fills confirmation before the next
+    # kernel step, instead of planning against a stale fill cache.
+    strategy_kind = str(
+        ((getattr(bot, "config", {}) or {}).get("live") or {}).get("strategy_kind")
+        or ""
+    ).strip().lower()
+    if not required and strategy_kind != "universal_grid":
         # HSL can estimate history. Other enabled fill/PnL
         # consumers retain the canonical strict surface; trailing input
         # availability is scoped separately by the strategy reader.

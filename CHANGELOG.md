@@ -10,6 +10,20 @@ since the latest release tag; these features may already be available when insta
   (`live.market_snapshot_ticker_strategy: "symbols"`): one-symbol requests instead of the
   full-market bookTicker payload every snapshot TTL. Above two symbols the fetch falls
   back to the bulk call, whose weight (2) is below the per-symbol total there.
+- Fix `universal_grid` first-start layering: a fresh ledger's burst of entry intents
+  now survives slow live submission. `live.universal_grid_snapshot_grace_seconds`
+  (default 10) is injected into the kernel as `snapshot_grace_ms`; backtests keep the
+  10s default and the value is excluded from the params fingerprint. The live host
+  serializes writes and admits one create per wave, so first-start bursts need the
+  wider window or the kernel deletes unseen intents and parks their levels behind
+  the strategy cooldown.
+- Fix `universal_grid` live halting with `position_mismatch` right after a take-profit
+  filled: fills are now a required planner surface for this strategy (they were dropped
+  whenever no PnL/cooldown consumer needed them, so the kernel reconciled a flat venue
+  position against a still-open lot using a stale fill cache), position changes force a
+  blocking fills refresh instead of waiting for the minute boundary, and the kernel
+  waits out a short grace window before halting on a deficit that a late fill can still
+  clear. Surplus positions and already-stopped ledgers still halt immediately.
 - Add an optional EMA initial gate to `universal_grid` (`ema_gate_mode: "initial"`,
   mirroring trailing_martingale): while a side has nothing filled yet, fresh entries wait
   until the reference price reaches the EMA band edge (`ema_span_0`/`ema_span_1` bands,

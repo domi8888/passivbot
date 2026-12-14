@@ -367,6 +367,38 @@ def test_backtest_rejects_isolation_breach_on_the_cached_params_path():
         )
 
 
+def _grace_bot(value):
+    from passivbot import Passivbot
+
+    bot = Passivbot.__new__(Passivbot)
+    bot.live_value = lambda _key: value
+    return bot
+
+
+def test_snapshot_grace_ms_from_live_config():
+    from passivbot import Passivbot
+
+    assert Passivbot._universal_grid_snapshot_grace_ms(_grace_bot(60.0)) == 60_000
+    assert Passivbot._universal_grid_snapshot_grace_ms(_grace_bot(10.5)) == 10_500
+
+
+def test_snapshot_grace_ms_falls_back_to_kernel_default():
+    """A bad knob value must never shrink the unseen-intent window."""
+    from passivbot import Passivbot
+
+    for bad in (0, 0.0, -5, float("nan"), float("inf"), "not-a-number", None):
+        assert (
+            Passivbot._universal_grid_snapshot_grace_ms(_grace_bot(bad)) == 10_000
+        ), bad
+
+
+def test_snapshot_grace_seconds_has_schema_default():
+    from config_utils import get_template_config
+
+    config = get_template_config()
+    assert config["live"]["universal_grid_snapshot_grace_seconds"] == 10.0
+
+
 def test_rejected_state_file_stays_rejected_on_later_cycles(tmp_path):
     # The per-process cache may only store a clean verdict. Caching the
     # rejection would make the next startup check in the same process return no

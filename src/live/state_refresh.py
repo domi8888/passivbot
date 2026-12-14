@@ -341,7 +341,11 @@ def authoritative_staged_refresh_plan(bot) -> set[str]:
     )
     if pending == {"open_orders"}:
         plan = {"open_orders"}
-        if should_prefetch_trailing_recovery:
+        if staged_fills_refresh_forced(bot):
+            # Same reason as the full cohort below: an open-orders-only cycle
+            # must not skip a fills fetch that a position change is waiting on.
+            plan.add("fills")
+        elif should_prefetch_trailing_recovery:
             bot._schedule_routine_fill_refresh_prefetch(reason="trailing_recovery")
         bot._authoritative_refresh_plan_surfaces = set(plan)
         return plan
@@ -354,6 +358,16 @@ def authoritative_staged_refresh_plan(bot) -> set[str]:
         if not coverage_ready:
             logging.debug(
                 "[state] staged fills refresh required: risk lookback coverage unproven"
+            )
+        elif staged_fills_refresh_forced(bot):
+            # Positions moved after the last fills fetch. The kernel reconciles
+            # exchange positions against ledger lots plus booked fills, so a
+            # fill that lands while positions are already flat reads as
+            # "flat account, no fill, one open lot" and halts the ledger for
+            # good. Keep fills in the blocking cohort here: a background
+            # prefetch would still leave the window open for a cycle.
+            logging.debug(
+                "[state] staged fills refresh forced: positions changed after last fills refresh"
             )
         elif (
             should_prefetch_trailing_recovery
@@ -390,6 +404,48 @@ def staged_fills_refresh_due(bot) -> bool:
     if last_updated_ms <= 0:
         return True
     return int(_utc_ms()) // 60_000 > last_updated_ms // 60_000
+
+
+def staged_fills_refresh_forced(bot) -> bool:
+    """Return whether a universal_grid bot must refresh fills this cycle.
+
+    Routine fills refresh waits for a minute boundary while positions refresh
+    every cycle. A take-profit that fills in between leaves the kernel holding
+    the exchange's flat position next to a still-open ledger lot, so
+    ``check_position_consistency`` reports ``position_mismatch`` and parks the
+    ledger in ``Halted``. That state has no transition back to ``Running`` and
+    survives a restart (only a fresh ledger re-initialises it), so one badly
+    timed fill stops the grid until someone resets the state file.
+
+    Scoped to universal_grid: other strategies tolerate a stale fill cache for
+    a cycle (and the planner already requires fills when a PnL consumer needs
+    them), so forcing a fetch on every position change would only add
+    settle-blocked refresh failures there. Note the fetch itself is still
+    settle-gated in ``update_pnls``; forcing only puts fills in the blocking
+    plan so the first post-settle cycle books them instead of waiting for the
+    next minute boundary. The planner-side gate in
+    ``live.planning_gates.staged_planner_required_surfaces`` is what actually
+    stops the kernel from stepping against the stale cache in between.
+    """
+    strategy_kind = str(
+        ((getattr(bot, "config", {}) or {}).get("live") or {}).get("strategy_kind")
+        or ""
+    ).strip().lower()
+    if strategy_kind != "universal_grid":
+        return False
+    ledger = getattr(bot, "freshness_ledger", None)
+    if ledger is None:
+        return False
+    surfaces = getattr(ledger, "surfaces", {}) or {}
+    positions_state = surfaces.get("positions")
+    fills_state = surfaces.get("fills")
+    if positions_state is None or fills_state is None:
+        return False
+    if int(getattr(fills_state, "updated_ms", 0) or 0) <= 0:
+        return False
+    changed_epoch = int(getattr(positions_state, "changed_epoch", -1))
+    fills_epoch = int(getattr(fills_state, "epoch", -1))
+    return changed_epoch > fills_epoch
 
 
 def staged_fills_can_prefetch_routine(bot) -> bool:
