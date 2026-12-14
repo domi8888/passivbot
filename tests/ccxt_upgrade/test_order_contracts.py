@@ -147,6 +147,46 @@ async def test_binance_fetch_tickers_for_symbols_requests_single_symbol_booktick
 
 
 @pytest.mark.asyncio
+async def test_binance_fetch_tickers_for_symbols_two_symbols_stays_per_symbol():
+    bot = BinanceBot.__new__(BinanceBot)
+    bot.markets_dict = {
+        "BTC/USDC:USDC": {"id": "BTCUSDC", "swap": True},
+        "ETH/USDC:USDC": {"id": "ETHUSDC", "swap": True},
+    }
+    bot.symbol_ids = {
+        "BTC/USDC:USDC": "BTCUSDC",
+        "ETH/USDC:USDC": "ETHUSDC",
+    }
+    bot.symbol_ids_inv = {
+        "BTCUSDC": "BTC/USDC:USDC",
+        "ETHUSDC": "ETH/USDC:USDC",
+    }
+    seen_params = []
+    prices = {
+        "BTCUSDC": ("100", "101"),
+        "ETHUSDC": ("200", "201"),
+    }
+
+    class _Api:
+        async def fapipublic_get_ticker_bookticker(self, params=None):
+            seen_params.append(params)
+            bid, ask = prices[params["symbol"]]
+            return {"symbol": params["symbol"], "bidPrice": bid, "askPrice": ask}
+
+    bot.cca = _Api()
+
+    tickers = await bot.fetch_tickers_for_symbols(
+        ["BTC/USDC:USDC", "ETH/USDC:USDC"]
+    )
+
+    assert seen_params == [{"symbol": "BTCUSDC"}, {"symbol": "ETHUSDC"}]
+    assert tickers["BTC/USDC:USDC"]["bid"] == 100.0
+    assert tickers["BTC/USDC:USDC"]["ask"] == 101.0
+    assert tickers["ETH/USDC:USDC"]["bid"] == 200.0
+    assert tickers["ETH/USDC:USDC"]["ask"] == 201.0
+
+
+@pytest.mark.asyncio
 async def test_binance_fetch_tickers_for_symbols_bulk_above_two_symbols():
     bot = BinanceBot.__new__(BinanceBot)
     bot.markets_dict = {
