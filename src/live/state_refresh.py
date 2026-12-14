@@ -236,6 +236,8 @@ async def refresh_authoritative_state_staged(bot) -> bool:
                 bot._last_authoritative_block_reason = "fills_unavailable"
         if bot._last_authoritative_block_reason is not None:
             now_ms = int(_utc_ms())
+            if not int(getattr(bot, "_fills_block_since_ms", 0) or 0):
+                bot._fills_block_since_ms = now_ms
             last_log_ms = int(
                 getattr(bot, "_fills_block_last_log_ms", 0) or 0
             )
@@ -248,6 +250,24 @@ async def refresh_authoritative_state_staged(bot) -> bool:
                     bot._last_authoritative_pending_pnl_count,
                     bot._last_authoritative_degraded_pnl_count,
                 )
+            # A freeze longer than any legitimate settle (host bound is 15s)
+            # must enter the hourly error budget instead of sitting invisible
+            # at errors_1h=0: each escalation minute counts one error, and
+            # the budget reaching its limit restarts the bot through the
+            # normal path. This is the exit a persistent venue/bookkeeping
+            # failure otherwise lacks.
+            blocked_for_ms = now_ms - int(bot._fills_block_since_ms)
+            last_escalation_ms = int(
+                getattr(bot, "_fills_block_escalated_ms", 0) or 0
+            )
+            if (
+                blocked_for_ms >= 60_000
+                and now_ms - last_escalation_ms >= 60_000
+            ):
+                bot._fills_block_escalated_ms = now_ms
+                escalate = getattr(bot, "restart_bot_on_too_many_errors", None)
+                if callable(escalate):
+                    await escalate()
         return False
     prepared_balance_snapshot = None
     if "balance" in plan:
@@ -307,6 +327,7 @@ async def refresh_authoritative_state_staged(bot) -> bool:
                 )
         await bot.handle_balance_update(source=balance_source)
     bot._finalize_authoritative_refresh_consistency(plan)
+    bot._fills_block_since_ms = 0
     return True
 
 

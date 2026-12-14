@@ -412,3 +412,39 @@ def test_rejected_state_file_stays_rejected_on_later_cycles(tmp_path):
         with pytest.raises(ValueError, match="new state path"):
             validate_startup(config)
 
+
+
+def _bare_bot():
+    from passivbot import Passivbot
+
+    return Passivbot.__new__(Passivbot)
+
+
+def test_expired_mismatch_resets_once_on_first_cycle_after_restart():
+    """Downtime counts toward the persisted mismatch window, so a long stop
+    would halt on the first cycle after restart. The first-cycle reset
+    grants one fresh window; in-window timestamps and halted ledgers are
+    untouched, and re-arming an expired timestamp later in the same process
+    does not reset again."""
+    from passivbot import Passivbot
+
+    now = 1_700_000_100_000
+    state = {
+        "sides": {
+            "old": {"phase": "running", "mismatch_since_ms": now - 3_600_000},
+            "fresh": {"phase": "running", "mismatch_since_ms": now - 5_000},
+            "halted": {"phase": "halted", "mismatch_since_ms": now - 3_600_000},
+            "clean": {"phase": "running", "mismatch_since_ms": 0},
+        }
+    }
+    bot = _bare_bot()
+    assert Passivbot._ug_reset_expired_mismatch_once(bot, state, now_ms=now) == 1
+    assert state["sides"]["old"]["mismatch_since_ms"] == 0
+    assert state["sides"]["fresh"]["mismatch_since_ms"] == now - 5_000
+    assert state["sides"]["halted"]["mismatch_since_ms"] == now - 3_600_000
+
+    # Second call in the same process is a no-op even if another ledger's
+    # timestamp has since expired.
+    state["sides"]["fresh"]["mismatch_since_ms"] = now - 3_600_000
+    assert Passivbot._ug_reset_expired_mismatch_once(bot, state, now_ms=now) == 0
+    assert state["sides"]["fresh"]["mismatch_since_ms"] == now - 3_600_000

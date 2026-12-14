@@ -22,17 +22,17 @@ fn snapshot_grace_ms(params: &UniversalGridParams) -> u64 {
     }
 }
 
-/// Grace for one intent kind. Only entry intents get the wide live window:
-/// they are placed in bursts the serialized host admits one per wave. A
-/// take-profit is placed singly, after its entry fill is already booked, so
-/// it reaches the snapshot within a cycle or two; widening TP grace would
-/// leave a lot without a resting take-profit for the whole window when the
-/// venue rejects the TP.
+/// Grace for one intent kind. Both kinds get the wide live window: entry
+/// intents are placed in bursts the serialized host admits one per wave,
+/// and take-profits burst the same way after a restart that keeps lots but
+/// loses resting orders (stop cancelled everything, kernel re-places N
+/// TPs, host admits ~1 per wave). With only the 10s default for TPs, the
+/// tail of that burst expires unseen five rounds running and its lots land
+/// in `dead_lots` with no take-profit ever again — far worse than a genuine
+/// venue rejection retrying after the wide window instead of after 10s.
 fn intent_grace_ms(params: &UniversalGridParams, kind: IntentKind) -> u64 {
-    match kind {
-        IntentKind::Entry => snapshot_grace_ms(params),
-        IntentKind::Tp => DEFAULT_SNAPSHOT_GRACE_MS,
-    }
+    let _ = kind;
+    snapshot_grace_ms(params)
 }
 
 fn default_snapshot_grace_ms() -> u64 {
@@ -753,7 +753,7 @@ pub fn step(
     apply_fills(params, &mut ledger, &fills, exchange.price_step);
     mark_snapshot(&mut ledger, &open_orders, exchange.price_step);
     finalize_intents(params, &mut ledger, now_ms, exchange.price_step);
-    check_position_consistency(
+    let mismatch_grace = check_position_consistency(
         params,
         &mut ledger,
         long_qty,
@@ -786,7 +786,7 @@ pub fn step(
                     intent.cancel_requested = true;
                 }
             }
-        } else if ledger.phase == GridPhase::Running && wants_entries {
+        } else if ledger.phase == GridPhase::Running && wants_entries && !mismatch_grace.iter().any(|flag| *flag) {
             maybe_move(params, exchange, book, balance, &mut ledger);
         }
     }
@@ -794,7 +794,14 @@ pub fn step(
     let mut entries = Vec::new();
     let mut closes = Vec::new();
     for side in active_sides(params) {
-        if ledger.phase == GridPhase::Running && wants_entries {
+        // No new entries on a leg whose position disagrees with the ledger
+        // this cycle: the grace window exists to let a late fill book, not
+        // to trade against an unseen position. Known lots keep their TPs.
+        let side_in_grace = mismatch_grace[match side {
+            BookSide::Long => 0,
+            BookSide::Short => 1,
+        }];
+        if ledger.phase == GridPhase::Running && wants_entries && !side_in_grace {
             entries.extend(plan_entries(
                 params, side, exchange, book, balance, now_ms, &mut ledger, ema_bands,
             ));
@@ -1400,16 +1407,19 @@ fn check_position_consistency(
     short_qty: f64,
     qty_step: f64,
     now_ms: u64,
-) {
+) -> [bool; 2] {
     let tolerance = (qty_step * 0.51).max(1e-8);
     let stopped = matches!(ledger.phase, GridPhase::Stopped);
     // Set only while a disagreement on some leg is inside its grace window;
     // the window is shared across legs, so a disagreement that appears later
     // inherits the earlier start. That only ever shortens a later leg's wait.
     let mut mismatch_in_grace = false;
+    // Per-leg grace flags, returned so the caller can suppress new entry
+    // orders on a mismatched leg for this cycle (see `step`).
+    let mut in_grace = [false, false];
     // Both legs are checked, not just the enabled ones: an opposite-side
     // position that this instance cannot manage must not be silently ignored.
-    for side in [BookSide::Long, BookSide::Short] {
+    for (side_idx, side) in [BookSide::Long, BookSide::Short].into_iter().enumerate() {
         let position = if side == BookSide::Long { long_qty } else { short_qty };
         let active = active_sides(params).contains(&side);
         let expected = if !active {
@@ -1447,10 +1457,10 @@ fn check_position_consistency(
                 // for; an unmanaged position there needs the operator at once.
                 ledger.phase = GridPhase::Halted;
                 ledger.halt_reason = "stopped_with_position".into();
-                return;
+                return [false, false];
             }
             if matches!(ledger.phase, GridPhase::Halted) {
-                return;
+                return [false, false];
             }
             // Either direction is a fill the host has not booked yet: a
             // take-profit booked late makes the venue hold *less* than the
@@ -1468,16 +1478,18 @@ fn check_position_consistency(
                 // `continue`, not `return`: a grace window on this leg must
                 // not skip the other leg's check this cycle.
                 mismatch_in_grace = true;
+                in_grace[side_idx] = true;
                 continue;
             }
             ledger.phase = GridPhase::Halted;
             ledger.halt_reason = "position_mismatch".into();
-            return;
+            return [false, false];
         }
     }
     if !mismatch_in_grace {
         ledger.mismatch_since_ms = 0;
     }
+    in_grace
 }
 
 fn exit_triggered(params: &UniversalGridParams, ledger: &GridLedger, book: &OrderBook, now_ms: u64) -> bool {
@@ -1985,7 +1997,7 @@ fn plan_takes(
             intent.kind == IntentKind::Tp
                 && intent.book_side == side
                 && intent.lot_id == lot_id
-                && (intent.seen || now_ms.saturating_sub(intent.placed_ms) < DEFAULT_SNAPSHOT_GRACE_MS)
+                && (intent.seen || now_ms.saturating_sub(intent.placed_ms) < intent_grace_ms(params, IntentKind::Tp))
                 && !intent.cancel_requested
         });
         if has_existing {
@@ -2104,7 +2116,7 @@ fn plan_takes(
         let resting = ledger.intents.iter().any(|intent| {
             intent.carried
                 && intent.book_side == side
-                && (intent.seen || now_ms.saturating_sub(intent.placed_ms) < DEFAULT_SNAPSHOT_GRACE_MS)
+                && (intent.seen || now_ms.saturating_sub(intent.placed_ms) < intent_grace_ms(params, IntentKind::Tp))
         });
         if !resting {
             ledger.intents.push(GridIntent {
@@ -2259,7 +2271,7 @@ fn side_has_pending_work(
                 && intent.book_side == side
                 && intent.lot_id == lot.id
                 && !intent.cancel_requested
-                && (intent.seen || now_ms.saturating_sub(intent.placed_ms) < DEFAULT_SNAPSHOT_GRACE_MS)
+                && (intent.seen || now_ms.saturating_sub(intent.placed_ms) < intent_grace_ms(params, IntentKind::Tp))
         })
     })
 }
@@ -3661,6 +3673,10 @@ mod tests {
             GridPhase::Running,
             "a flat account next to an open lot must not halt on the first read"
         );
+        assert!(
+            pending.entries.is_empty(),
+            "no new entries on the mismatched leg during the grace window"
+        );
         assert_eq!(pending.ledger.mismatch_since_ms, 20_000);
 
         let booked = drive(
@@ -3700,6 +3716,10 @@ mod tests {
             "first surplus reading only opens the grace window"
         );
         assert_eq!(update.ledger.mismatch_since_ms, 1);
+        assert!(
+            update.entries.is_empty(),
+            "no new entries may be placed against an unseen surplus position"
+        );
         let settled = drive(
             &params,
             update.ledger,
@@ -4058,12 +4078,11 @@ mod tests {
     }
 
     #[test]
-    fn tp_intents_expire_on_the_default_grace_not_the_wide_entry_grace() {
-        // The wide live grace exists for entry bursts only. A take-profit is
-        // placed singly after its fill is booked, so it must still expire on
-        // the 10s default: with 60s entry grace configured, a 20s-old unseen
-        // TP intent is treated as rejected (strike recorded) while a
-        // same-age entry intent survives untouched.
+    fn tp_and_entry_intents_share_the_configured_grace() {
+        // Both kinds ride the host's serialized submission pace: entry
+        // bursts at first start, TP bursts after a restart that kept lots.
+        // With a 60s grace both a 20s-old unseen entry and TP intent
+        // survive; past the window both expire (TP strike, entry retry).
         let params = burst_params(60_000);
         let mut ledger = ledger_with_one_long_lot();
         let intent = |kind: IntentKind, level: u32, lot_id: u64, price: f64| GridIntent {
@@ -4089,20 +4108,80 @@ mod tests {
         finalize_intents(&params, &mut ledger, 20_000, exchange().price_step);
         assert_eq!(
             ledger.intents.len(),
-            1,
-            "entry intent inside the wide grace must survive, got {:?}",
+            2,
+            "both intents inside the wide grace must survive, got {:?}",
             ledger.intents
         );
-        assert_eq!(ledger.intents[0].kind, IntentKind::Entry);
-        assert_eq!(
-            ledger.tp_reject_strikes,
-            vec![(1, 1)],
-            "the aged-out TP must count as one venue rejection"
-        );
+        assert!(ledger.tp_reject_strikes.is_empty());
+        assert!(ledger.retry_not_before.is_empty());
+
+        finalize_intents(&params, &mut ledger, 70_000, exchange().price_step);
         assert!(
-            ledger.retry_not_before.is_empty(),
-            "no entry level may be parked, got {:?}",
-            ledger.retry_not_before
+            ledger.intents.is_empty(),
+            "past the window both intents expire, got {:?}",
+            ledger.intents
+        );
+        assert_eq!(ledger.tp_reject_strikes, vec![(1, 1)]);
+        assert_eq!(ledger.retry_not_before.len(), 1);
+    }
+
+    #[test]
+    fn starved_tp_burst_survives_under_the_wide_grace() {
+        // Regression: with TPs on the 10s default this loop accumulated 5
+        // strikes on the tail lots (dead_lots on the next planning step).
+        // Both kinds now share the host grace, so 20s-old unseen TP intents
+        // survive and no strike is recorded.
+        let params = burst_params(60_000);
+        let mut ledger = GridLedger::default();
+        ledger.anchor = 100.0;
+        ledger.spacing = 1.0;
+        ledger.generation = 1;
+        ledger.equity_snapshot = 10_000.0;
+        for id in 1..=8u64 {
+            ledger.lots.push(GridLot {
+                id,
+                qty: 1.0,
+                entry_price: 99.0,
+                tp_price: 100.0,
+                generation: 1,
+                level: id as u32,
+                book_side: BookSide::Long,
+            });
+        }
+        for round in 0..5u32 {
+            let now = (round as u64 + 1) * 20_000;
+            ledger.intents.retain(|i| i.kind != IntentKind::Tp);
+            for id in 1..=8u64 {
+                ledger.intents.push(GridIntent {
+                    kind: IntentKind::Tp,
+                    level: id as u32,
+                    lot_id: id,
+                    price: 100.0,
+                    qty: 1.0,
+                    filled_qty: 0.0,
+                    fill_notional: 0.0,
+                    placed_ms: now - 20_000,
+                    generation: 1,
+                    spacing: 1.0,
+                    cancel_requested: false,
+                    seen: id <= 3,
+                    book_side: BookSide::Long,
+                    carried: false,
+                });
+            }
+            finalize_intents(&params, &mut ledger, now, exchange().price_step);
+        }
+        assert!(
+            ledger.tp_reject_strikes.is_empty(),
+            "no TP strike may accrue inside the wide grace, got {:?}",
+            ledger.tp_reject_strikes
+        );
+        assert!(ledger.dead_lots.is_empty());
+        let settled = drive(&params, ledger, 120_000, 100.0, 100.2, 8.0, &[], &[], false);
+        assert!(
+            settled.ledger.dead_lots.is_empty(),
+            "no lot may be given up on, got {:?}",
+            settled.ledger.dead_lots
         );
     }
 

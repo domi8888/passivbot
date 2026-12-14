@@ -6195,13 +6195,21 @@ class Passivbot:
         if now - last_log < 60_000:
             return
         self._authoritative_fill_block_log_ms = now
-        if (
-            getattr(self, "_last_authoritative_block_reason", None)
-            == "fill_history_coverage"
-        ):
+        reason = getattr(self, "_last_authoritative_block_reason", None)
+        if reason == "fill_history_coverage":
             logging.info(
                 "[fills] authoritative refresh waiting for fill-history coverage | "
                 "action=retry_without_restart retry_in=%.1fs",
+                float(retry_delay_seconds),
+            )
+        elif reason in ("fills_unavailable", "degraded_pnl", "pending_pnl"):
+            logging.info(
+                "[fills] authoritative refresh blocked on fills fetch | "
+                "reason=%s pending_pnl=%d degraded_pnl=%d "
+                "action=retry_without_restart retry_in=%.1fs",
+                reason,
+                pending_count,
+                degraded_count,
                 float(retry_delay_seconds),
             )
         else:
@@ -18022,6 +18030,37 @@ class Passivbot:
             return 10_000
         return min(int(round(seconds * 1000.0)), 3_600_000)
 
+    def _ug_reset_expired_mismatch_once(self, grid_state, *, now_ms: int) -> int:
+        """Give a ledger loaded after long downtime one fresh mismatch window.
+
+        `mismatch_since_ms` persists across restarts by design (a restart
+        inside the window must not buy a new one). But downtime counts
+        toward the window: a bot stopped for an hour would halt on its
+        first step because the timestamp expired while no fills could be
+        fetched at all. Startup already performs a full fills refresh
+        before planning, so a disagreement still visible on the first
+        cycle is one the normal grace applies to from that cycle. Reset
+        only ledgers whose timestamp is already past the kernel window
+        (15s, `MISMATCH_GRACE_MS` in universal_grid.rs) and only once per
+        process; a ledger still inside its window keeps its original
+        deadline, and a halted ledger stays halted.
+        """
+        if getattr(self, "_ug_mismatch_reset_done", False):
+            return 0
+        self._ug_mismatch_reset_done = True
+        reset = 0
+        sides = (grid_state or {}).get("sides") or {}
+        for ledger in sides.values():
+            if not isinstance(ledger, dict):
+                continue
+            if str(ledger.get("phase") or "") == "halted":
+                continue
+            since = int(ledger.get("mismatch_since_ms") or 0)
+            if since and int(now_ms) - since >= 15_000:
+                ledger["mismatch_since_ms"] = 0
+                reset += 1
+        return reset
+
     def _log_universal_grid_halts(self, grid_sides) -> None:
         """Surface a halted grid ledger; it otherwise only exists in the state file."""
         seen = getattr(self, "_universal_grid_halt_seen", None)
@@ -18276,6 +18315,7 @@ class Passivbot:
             grid_state_path = (config.get("live") or {}).get("universal_grid_state_path")
             acquire_instance_lock(grid_state_path)
             grid_state = load_state(grid_state_path)
+            self._ug_reset_expired_mismatch_once(grid_state, now_ms=now_ms)
             # Read the *effective* config: `validate_startup` folds
             # `coin_overrides` in, and a neutral mode declared only in an
             # override must produce the shared neutral ledger key here too.

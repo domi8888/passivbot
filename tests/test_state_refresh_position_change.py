@@ -476,3 +476,49 @@ def test_fills_failure_in_blocking_plan_sets_reason_and_logs_error_for_ug(caplog
     assert ok is False
     assert tm._last_authoritative_block_reason is None
     assert "[fills] blocking fills refresh failed" not in caplog.text
+
+
+def test_fills_freeze_escalates_into_error_budget_after_60s(monkeypatch):
+    """A blocking fills failure older than any legitimate settle must count
+    toward the hourly error budget (restart_bot_on_too_many_errors), not sit
+    invisible at errors_1h=0 forever. Settle-length failures (<60s) do not
+    escalate."""
+    import asyncio
+
+    clock = {"now": 1_700_000_000_000}
+    monkeypatch.setattr(state_refresh, "_utc_ms", lambda: clock["now"])
+
+    class _FreezeBot:
+        def __init__(self):
+            self.config = {"live": {"strategy_kind": "universal_grid"}}
+            self._last_authoritative_block_reason = None
+            self._last_fill_refresh_block_reason = None
+            self.escalations = 0
+
+        def _authoritative_staged_refresh_plan(self):
+            return {"fills"}
+
+        async def _fetch_authoritative_state_staged_snapshot(self, plan):
+            return {"pnls_ok": False, "pending_pnl_count": 0, "degraded_pnl_count": 0}
+
+        def _live_risk_uses_authoritative_pnl(self):
+            return False
+
+        async def restart_bot_on_too_many_errors(self):
+            self.escalations += 1
+
+    bot = _FreezeBot()
+    ok = asyncio.run(state_refresh.refresh_authoritative_state_staged(bot))
+    assert ok is False and bot.escalations == 0
+
+    clock["now"] += 30_000  # settle-length failure: still no escalation
+    asyncio.run(state_refresh.refresh_authoritative_state_staged(bot))
+    assert bot.escalations == 0
+
+    clock["now"] += 31_000  # 61s continuous: escalate exactly once
+    asyncio.run(state_refresh.refresh_authoritative_state_staged(bot))
+    assert bot.escalations == 1
+
+    clock["now"] += 10_000  # throttled: no second escalation yet
+    asyncio.run(state_refresh.refresh_authoritative_state_staged(bot))
+    assert bot.escalations == 1
