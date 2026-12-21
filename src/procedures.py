@@ -164,8 +164,9 @@ def load_user_info(user: str, api_keys_path="api-keys.json") -> dict:
 
     Entries carrying ``keychain`` (see src/credential_source.py) take their
     secrets from the fund dashboard's macOS keychain vault instead of the file;
-    the file then only supplies metadata. Keychain failures raise instead of
-    falling back to plaintext.
+    entries carrying ``envPrefix`` read ``<prefix>_KEY``/``_SECRET`` from the
+    process environment. The file then only supplies metadata. Credential
+    failures raise instead of falling back to plaintext.
 
     Returns all fields from the user's entry, plus empty string defaults
     for legacy fields to maintain backwards compatibility with existing bots.
