@@ -6,6 +6,12 @@ since the latest release tag; these features may already be available when insta
 
 ## Unreleased
 
+- `api-keys.json` entries can now source credentials from process environment
+  variables via `"envPrefix": "PB_BINANCE_01"` (`PB_BINANCE_01_KEY`,
+  `PB_BINANCE_01_SECRET`, optional `PB_BINANCE_01_PASSPHRASE`) for hosts without
+  the macOS fund-dashboard keychain (Linux/systemd `EnvironmentFile`). The source
+  is fail-closed, mutually exclusive with `keychain`, and still ignores stale
+  plaintext fields with a warning.
 - Binance live market snapshots can now fetch bookTicker per symbol
   (`live.market_snapshot_ticker_strategy: "symbols"`): one-symbol requests instead of the
   full-market bookTicker payload every snapshot TTL. Above two symbols the fetch falls

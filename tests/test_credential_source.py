@@ -223,3 +223,134 @@ def test_load_exchange_key_secret_passphrase_uses_vault(vault):
     assert procedures.load_exchange_key_secret_passphrase(
         "binance_01", api_keys_path=str(path)
     ) == ("okx", "k", "s", "p")
+
+
+def test_env_backed_entry_reads_variables_and_drops_markers(vault, monkeypatch, caplog):
+    monkeypatch.setenv("PB_BINANCE_01_KEY", "env-key")
+    monkeypatch.setenv("PB_BINANCE_01_SECRET", "env-secret")
+    path = _write_keys(
+        vault,
+        {
+            "exchange": "binance",
+            "account_type": "portfolio_margin",
+            "quote": "USDC",
+            "envPrefix": "PB_BINANCE_01",
+        },
+    )
+
+    with caplog.at_level("INFO"):
+        info = procedures.load_user_info("binance_01", api_keys_path=str(path))
+
+    assert info["key"] == "env-key"
+    assert info["secret"] == "env-secret"
+    assert "envPrefix" not in info
+    assert "keychain" not in info
+    assert "environment variables with prefix PB_BINANCE_01" in caplog.text
+    assert "env-key" not in caplog.text
+    assert "env-secret" not in caplog.text
+
+
+def test_env_backed_entry_optional_passphrase(vault, monkeypatch):
+    monkeypatch.setenv("PB_OKX_KEY", "env-key")
+    monkeypatch.setenv("PB_OKX_SECRET", "env-secret")
+    monkeypatch.setenv("PB_OKX_PASSPHRASE", "env-pass")
+    path = _write_keys(
+        vault, {"exchange": "okx", "envPrefix": "PB_OKX"}
+    )
+
+    assert procedures.load_exchange_key_secret_passphrase(
+        "binance_01", api_keys_path=str(path)
+    ) == ("okx", "env-key", "env-secret", "env-pass")
+
+
+def test_env_backed_missing_variable_fails_closed(tmp_path, monkeypatch):
+    monkeypatch.delenv("PB_BINANCE_01_KEY", raising=False)
+    monkeypatch.setenv("PB_BINANCE_01_SECRET", "env-secret")
+    path = _write_keys(
+        tmp_path,
+        {
+            "exchange": "binance",
+            "key": "file-key",
+            "secret": "file-secret",
+            "envPrefix": "PB_BINANCE_01",
+        },
+    )
+
+    with pytest.raises(credential_source.CredentialSourceError) as excinfo:
+        procedures.load_user_info("binance_01", api_keys_path=str(path))
+
+    message = str(excinfo.value)
+    assert "missing: PB_BINANCE_01_KEY" in message
+    assert "env-secret" not in message
+    assert "file-secret" not in message
+
+
+def test_env_backed_secret_missing_fails_closed(tmp_path, monkeypatch):
+    monkeypatch.setenv("PB_BINANCE_01_KEY", "env-key")
+    monkeypatch.delenv("PB_BINANCE_01_SECRET", raising=False)
+    path = _write_keys(tmp_path, {"exchange": "binance", "envPrefix": "PB_BINANCE_01"})
+
+    with pytest.raises(credential_source.CredentialSourceError) as excinfo:
+        procedures.load_user_info("binance_01", api_keys_path=str(path))
+
+    assert "PB_BINANCE_01_SECRET" in str(excinfo.value)
+
+
+def test_env_backed_ignores_stale_plaintext_and_warns(vault, monkeypatch, caplog):
+    monkeypatch.setenv("PB_BINANCE_01_KEY", "env-key")
+    monkeypatch.setenv("PB_BINANCE_01_SECRET", "env-secret")
+    path = _write_keys(
+        vault,
+        {
+            "exchange": "binance",
+            "key": "file-key",
+            "secret": "file-secret",
+            "envPrefix": "PB_BINANCE_01",
+        },
+    )
+
+    with caplog.at_level("INFO"):
+        info = procedures.load_user_info("binance_01", api_keys_path=str(path))
+
+    assert info["key"] == "env-key"
+    assert info["secret"] == "env-secret"
+    assert "ignoring plaintext key, secret" in caplog.text
+
+
+def test_env_and_keychain_together_are_rejected(vault, monkeypatch):
+    monkeypatch.setenv("PB_BINANCE_01_KEY", "env-key")
+    monkeypatch.setenv("PB_BINANCE_01_SECRET", "env-secret")
+    path = _write_keys(
+        vault,
+        {
+            "exchange": "binance",
+            "keychain": "acct",
+            "envPrefix": "PB_BINANCE_01",
+        },
+    )
+
+    with pytest.raises(credential_source.CredentialSourceError) as excinfo:
+        procedures.load_user_info("binance_01", api_keys_path=str(path))
+
+    assert "both keychain and envPrefix" in str(excinfo.value)
+
+
+def test_env_prefix_must_be_non_empty(tmp_path):
+    path = _write_keys(tmp_path, {"exchange": "binance", "envPrefix": "  "})
+
+    with pytest.raises(credential_source.CredentialSourceError) as excinfo:
+        procedures.load_user_info("binance_01", api_keys_path=str(path))
+
+    assert "envPrefix must be a non-empty string" in str(excinfo.value)
+
+
+def test_env_backed_entry_does_not_touch_the_vault(vault, monkeypatch):
+    monkeypatch.setenv("PB_BINANCE_01_KEY", "env-key")
+    monkeypatch.setenv("PB_BINANCE_01_SECRET", "env-secret")
+    _set_state(vault, mode="raise", exc="vault must not be read")
+    path = _write_keys(vault, {"exchange": "binance", "envPrefix": "PB_BINANCE_01"})
+
+    info = procedures.load_user_info("binance_01", api_keys_path=str(path))
+
+    assert info["key"] == "env-key"
+    assert info["secret"] == "env-secret"

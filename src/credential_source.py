@@ -1,6 +1,6 @@
-"""Read exchange credentials from the fund-dashboard macOS keychain vault.
+"""Read exchange credentials from a keychain vault or process environment.
 
-Opt-in per account in api-keys.json::
+Two opt-in credential sources per account in api-keys.json::
 
     "binance_01": {
         "exchange": "binance",
@@ -8,10 +8,19 @@ Opt-in per account in api-keys.json::
         "keychain": "passivbot-binance-01"
     }
 
+    "binance_02": {
+        "exchange": "binance",
+        "account_type": "portfolio_margin",
+        "envPrefix": "PB_BINANCE_02"
+    }
+
 When ``keychain`` is set the entry carries only metadata; ``key``/``secret``/
 ``passphrase`` are read from the sealed envelope by ``fundd/keychain.py`` in the
-fund dashboard checkout. There is no plaintext fallback: if the dashboard is
-not running and unlocked, loading fails.
+fund dashboard checkout (macOS). When ``envPrefix`` is set they are read from
+``<prefix>_KEY`` / ``<prefix>_SECRET`` (and optional ``<prefix>_PASSPHRASE``) in
+the process environment (Linux/systemd, ``EnvironmentFile``). The two markers are
+mutually exclusive. There is no plaintext fallback: if the vault is locked or a
+required variable is missing, loading fails.
 
 The envelope is decrypted in this process; nothing is written to disk.
 """
@@ -27,6 +36,12 @@ from typing import Any, Optional
 
 ENV_ROOT = "PASSIVBOT_FUNDD_ROOT"
 DEFAULT_ROOT = Path.home() / "Documents" / "project" / "资金"
+ENV_PREFIX_FIELD = "envPrefix"
+ENV_SUFFIXES = (
+    ("KEY", "key", True),
+    ("SECRET", "secret", True),
+    ("PASSPHRASE", "passphrase", False),
+)
 
 # Sealed payload field -> api-keys.json legacy field consumed by CCXTBot.
 _FIELD_MAP = {
@@ -68,6 +83,48 @@ def keychain_account(user: str, entry: dict) -> Optional[str]:
         return user
     name = str(flag).strip()
     return name or user
+
+
+def env_prefix(entry: dict) -> Optional[str]:
+    """Return the env variable prefix for an entry, or None when env sourcing is off."""
+    flag = entry.get(ENV_PREFIX_FIELD)
+    if flag is None or flag is False:
+        return None
+    if not isinstance(flag, str) or not flag.strip():
+        raise CredentialSourceError(
+            f"{ENV_PREFIX_FIELD} must be a non-empty string, got {flag!r}"
+        )
+    return flag.strip()
+
+
+def env_var_names(prefix: str) -> dict[str, str]:
+    return {suffix: f"{prefix}_{suffix}" for suffix, _field, _required in ENV_SUFFIXES}
+
+
+def read_env_secrets(user: str, prefix: str) -> dict:
+    """Read secrets from ``<prefix>_KEY`` / ``<prefix>_SECRET`` env variables."""
+    names = env_var_names(prefix)
+    missing = [
+        names[suffix]
+        for suffix, _field, required in ENV_SUFFIXES
+        if required and not os.environ.get(names[suffix], "").strip()
+    ]
+    if missing:
+        raise CredentialSourceError(
+            f"environment credentials for user {user!r} (prefix {prefix!r}) missing: "
+            + ", ".join(missing)
+        )
+    out: dict[str, str] = {}
+    for suffix, field, required in ENV_SUFFIXES:
+        value = os.environ.get(names[suffix], "")
+        if not value.strip():
+            continue
+        out[field] = value
+    if not out.get("key") or not out.get("secret"):
+        raise CredentialSourceError(
+            f"environment credentials for user {user!r} (prefix {prefix!r}) carry no key/secret"
+        )
+    return out
 
 
 def fundd_root() -> Path:
@@ -187,20 +244,59 @@ def keychain_secrets(user: str, entry: dict, *, source: str) -> Optional[dict]:
 
 
 def plaintext_conflicts(entry: dict) -> list[str]:
-    """Plaintext credential fields still present on a keychain-backed entry."""
+    """Plaintext credential fields still present on a sourced entry."""
     return [field for field in PLAINTEXT_FIELDS if entry.get(field)]
 
 
+def env_secrets(user: str, entry: dict, *, source: str) -> Optional[dict]:
+    """Secrets for an env-backed entry, or None when env sourcing is off.
+
+    Read fresh from the process environment on every call (cheap, and avoids a
+    stale cache when tests or wrappers change variables).
+    """
+    prefix = env_prefix(entry)
+    if not prefix:
+        return None
+    if keychain_account(user, entry):
+        raise CredentialSourceError(
+            f"user {user!r} sets both keychain and {ENV_PREFIX_FIELD}; pick one credential source"
+        )
+    secrets = read_env_secrets(user, prefix)
+    cache_key = (source, f"{user}\x00env:{prefix}")
+    with _LOCK:
+        first = cache_key not in _LOGGED
+        _LOGGED.add(cache_key)
+    if first:
+        logging.info(
+            "[config] user %s credentials from environment variables with prefix %s",
+            user,
+            prefix,
+        )
+        stale = plaintext_conflicts(entry)
+        if stale:
+            logging.warning(
+                "[config] user %s is env-backed; ignoring plaintext %s left in %s. "
+                "Delete those fields.",
+                user,
+                ", ".join(stale),
+                source,
+            )
+    return dict(secrets)
+
+
 def apply_entry_secrets(user: str, entry: dict, api_keys_path: str) -> dict:
-    """Merge vault secrets into ``entry`` in place and drop the ``keychain`` marker.
+    """Merge sourced secrets into ``entry`` in place and drop source markers.
 
     Shared by ``procedures.load_user_info`` and standalone tools that read
     api-keys.json without importing the heavier bot modules.
     """
-    secrets = keychain_secrets(user, entry, source=api_keys_path)
+    secrets = env_secrets(user, entry, source=api_keys_path)
+    if secrets is None:
+        secrets = keychain_secrets(user, entry, source=api_keys_path)
     if secrets:
         entry.update(secrets)
     entry.pop("keychain", None)
+    entry.pop(ENV_PREFIX_FIELD, None)
     return entry
 
 
